@@ -5,9 +5,14 @@
 // belongs to which title, in <data>/collection.json:
 //
 //   books     a title (from Hardcover, or from the file's own details) and its files
+//             An audiobook counts as one file, however many files it is made
+//             of: a single m4b, a folder of mp3s, or loose parts. It can sit
+//             beside an ebook of the same title, or be a title by itself.
 //   expected  downloads that were asked for from a book's page, so the file
 //             can be tied to that book by itself when it arrives
-//   progress  per account, per file: where the reader app last was
+//   progress  per account, per file: where the reader app last was. An ebook
+//             and an audiobook of one title each have their own; the app
+//             carries the place from one to the other (see ../sync.js)
 //
 // The download folder is shared by everyone who can sign in, and so is the
 // collection. Reading progress is kept per account.
@@ -15,8 +20,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { EpubError, readEpub } from '../epub.js';
+import { AudioError, PLAYABLE, readAudio } from '../audio.js';
+import { EpubError, readEpub, readEpubStructure } from '../epub.js';
 import { fold, words } from '../match.js';
+import { buildSync } from '../sync.js';
+import { Zip, ZipError } from '../zip.js';
 
 const SCAN_FRESH_MS = 2500;
 const MAX_DEPTH = 5;
@@ -28,6 +36,17 @@ const COVER_EXTS = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/
 const EBOOK = new Set(['epub', 'mobi', 'azw', 'azw3', 'kfx', 'pdf', 'fb2', 'djvu', 'lit', 'cbz', 'cbr', 'txt', 'rtf', 'doc', 'docx']);
 const AUDIO = new Set(['mp3', 'm4b', 'm4a', 'flac', 'ogg', 'opus', 'aac', 'wav', 'wma']);
 const ARCHIVE = new Set(['zip', 'rar', '7z', 'tar', 'gz']);
+const IMAGE = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
+const IMAGE_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+// A folder that is one disc or part of an audiobook belongs to the folder above it.
+const DISC = /^(cd|disc|disk|part|volume|vol)[ ._-]*\d+$/i;
+const MAX_TRACKS = 2000;
+const MAX_PROBES = 6000;
+// What is left free on the disk after unpacking an archive.
+const SPARE_BYTES = 200 * 1024 * 1024;
+
+/** 2, 10, 1 in the order a person would put them, not as text. */
+const natural = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 /** An error whose message is meant for the person using the app. */
 export class CollectionError extends Error {
@@ -53,6 +72,17 @@ function readJson(file) {
 
 const text = (value, max = 500) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
 const number = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+const dirOf = (relPath) => (relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '');
+
+/** The folder an audio file's audiobook is: the one it is in, or the one above a "CD 2". Empty for the download folder itself. */
+function audiobookDir(relPath) {
+  const dir = dirOf(relPath);
+  const parent = dirOf(dir);
+  return parent && DISC.test(dir.slice(parent.length + 1)) ? parent : dir;
+}
+
+/** A name without the numbers that tell its parts apart: "Heart-Part01.mp3" and "Heart-Part02.mp3" come out alike. */
+const partSkeleton = (name) => fold(name).replace(/\d+/g, '#').replace(/\s+/g, ' ');
 
 export function formatOf(name) {
   return path.extname(name).slice(1).toLowerCase();
@@ -77,6 +107,9 @@ export function nameQuery(name) {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+/** The same for a folder, whose name has no extension to take off. */
+const folderQuery = (name) => nameQuery(`${name}.x`);
 
 /** The facts kept about a title, from whatever described it. */
 function bookFacts(source) {
@@ -119,6 +152,9 @@ export class Collection {
     this.scanned = null;       // { at, files: Map<relative path, {path, name, size, mtimeMs}> }
     this.coverJobs = new Map();
     this.listeners = new Set();
+    this.probes = new Map();    // "path|size|mtime" -> what readAudio() said, or the error it gave
+    this.unpacking = new Map(); // archive path -> the promise of the folder it is unpacked into
+    this.syncs = new Map();     // book id -> { key, sync }
   }
 
   load() {
@@ -200,17 +236,17 @@ export class Collection {
     walk(this.downloadDir, '', 0);
     this.scanned = { at: Date.now(), files };
     this.#relink(files);
+    this.#refreshAudio(files);
     return files;
   }
 
   /** A file that was renamed or moved keeps its title: the one loose file of the same size takes its place. */
   #relink(files) {
-    const taken = new Set();
-    for (const book of this.books.values()) for (const f of book.files) taken.add(f.path);
+    const taken = this.#taken();
     let changed = false;
     for (const book of this.books.values()) {
       for (const f of book.files) {
-        if (files.has(f.path)) continue;
+        if (f.audio || files.has(f.path)) continue;
         const same = [...files.values()].filter((c) => !taken.has(c.path) && c.size === f.size && formatOf(c.name) === f.format);
         if (same.length !== 1) continue;
         taken.add(same[0].path);
@@ -219,6 +255,183 @@ export class Collection {
       }
     }
     if (changed) this.#save();
+  }
+
+  // -------------------------------------------------------------- audiobooks
+
+  /** Every path in the download folder that belongs to a title already. */
+  #taken() {
+    const taken = new Set();
+    for (const book of this.books.values()) {
+      for (const f of book.files) {
+        if (!f.audio) {
+          taken.add(f.path);
+          continue;
+        }
+        for (const t of f.audio.tracks) taken.add(t.path);
+        if (f.audio.archive) taken.add(f.audio.archive);
+        if (f.audio.cover?.image) taken.add(f.audio.cover.image);
+      }
+    }
+    return taken;
+  }
+
+  /** The folders that are audiobooks in the collection. What else lies in them (a cover, a note) is theirs. */
+  #audioDirs() {
+    const dirs = new Set();
+    for (const book of this.books.values()) for (const f of book.files) if (f.audio?.folder) dirs.add(f.path);
+    return dirs;
+  }
+
+  /**
+   * Audio files by the folder they are an audiobook in. Files in the download folder itself are
+   * left out: each of those is on its own until it is said which belong together.
+   * @param {Iterable<object>} entries files as scan() lists them
+   * @returns {Map<string, object[]>} folder -> its audio files, in playing order
+   */
+  #audioFolders(entries) {
+    const groups = new Map();
+    for (const f of entries) {
+      if (kindOf(formatOf(f.name)) !== 'audio') continue;
+      const dir = audiobookDir(f.path);
+      if (!dir) continue;
+      if (!groups.has(dir)) groups.set(dir, []);
+      groups.get(dir).push(f);
+    }
+    for (const list of groups.values()) list.sort((a, b) => natural.compare(a.path, b.path));
+    return groups;
+  }
+
+  /** What an audio file says about itself, read once and then remembered while the file stays as it is. */
+  #probe(entry) {
+    const key = `${entry.path}|${entry.size}|${entry.mtimeMs}`;
+    let known = this.probes.get(key);
+    if (!known) {
+      try {
+        known = { info: readAudio(path.join(this.downloadDir, entry.path)) };
+      } catch (err) {
+        known = { error: err instanceof AudioError ? err.message : 'This file could not be read.' };
+      }
+      this.probes.set(key, known);
+      if (this.probes.size > MAX_PROBES) this.probes.delete(this.probes.keys().next().value);
+    }
+    return known;
+  }
+
+  /**
+   * Put an audiobook together from its files.
+   * @param {object[]} entries audio files as scan() lists them, in playing order
+   * @param {object[]} [images] pictures lying next to them, one of which may be the cover
+   * @returns {object | null} what is kept of it, or null when none of the files can be played
+   */
+  #buildAudio(entries, images = []) {
+    const tracks = [];
+    const probes = [];
+    let skipped = 0;
+    for (const entry of entries.slice(0, MAX_TRACKS)) {
+      const known = this.#probe(entry);
+      if (!known.info) {
+        skipped += 1;
+        continue;
+      }
+      tracks.push({ path: entry.path, size: entry.size, mtimeMs: entry.mtimeMs, duration: known.info.duration, title: '' });
+      probes.push(known.info);
+    }
+    if (!tracks.length) return null;
+
+    // The titles inside the files, unless they are no use: missing, or the same in every file.
+    const own = probes.map((p) => p.title);
+    const telling = own.every(Boolean) && (tracks.length === 1 || new Set(own).size === tracks.length);
+    tracks.forEach((t, i) => {
+      t.title = telling ? own[i] : path.basename(t.path, path.extname(t.path)).replace(/[_]+/g, ' ').trim();
+    });
+
+    // Chapters, counted from the start of the whole book: those a file marks itself, or else one per file.
+    const chapters = [];
+    let at = 0;
+    tracks.forEach((t, i) => {
+      if (probes[i].chapters.length) {
+        for (const c of probes[i].chapters) chapters.push({ title: c.title || `Chapter ${chapters.length + 1}`, start: Math.round((at + c.start) * 1000) / 1000 });
+      } else if (tracks.length > 1) {
+        chapters.push({ title: t.title, start: Math.round(at * 1000) / 1000 });
+      }
+      at += t.duration;
+    });
+
+    let cover = null;
+    const withArt = probes.findIndex((p) => p.hasCover);
+    if (withArt >= 0) {
+      cover = { track: withArt };
+    } else if (images.length) {
+      const named = images.filter((f) => /cover|folder|front/i.test(f.name));
+      const pick = (named.length ? named : images).slice().sort((a, b) => b.size - a.size)[0];
+      cover = { image: pick.path };
+    }
+
+    const first = probes[0];
+    return {
+      audio: {
+        duration: Math.round(at * 1000) / 1000,
+        tracks,
+        chapters,
+        cover: cover || undefined,
+        skipped: skipped || undefined,
+        stamp: tracks.map((t) => `${t.path}|${t.size}|${t.mtimeMs}`).join('\n'),
+      },
+      size: tracks.reduce((sum, t) => sum + t.size, 0),
+      format: formatOf(tracks[0].path),
+      // What the files say the book is. In an audiobook the "album" is the book and the "artist" its author.
+      facts: {
+        title: first.album || (tracks.length === 1 ? first.title : ''),
+        authors: [first.albumArtist || first.artist].filter(Boolean).flatMap((a) => a.split(/\s*[;/]\s*|\s+&\s+/)).filter(Boolean).slice(0, 4),
+        year: first.year,
+      },
+    };
+  }
+
+  /** The files a folder's audiobook is made of right now, and the pictures beside them. */
+  #folderContents(dir, files) {
+    const entries = this.#audioFolders(files.values()).get(dir) || [];
+    const images = [...files.values()].filter((f) => IMAGE.has(formatOf(f.name)) && audiobookDir(f.path) === dir);
+    return { entries, images };
+  }
+
+  /**
+   * Audiobooks follow their files: a folder that gained or lost a file is read again, and an audio
+   * file tied to a title by an older version becomes an audiobook that can be played.
+   */
+  #refreshAudio(files) {
+    let changed = false;
+    for (const book of this.books.values()) {
+      for (const f of book.files) {
+        if (f.audio?.folder) {
+          const { entries, images } = this.#folderContents(f.path, files);
+          if (!entries.length) continue; // gone: shown as missing, and found again if it comes back
+          const stamp = entries.map((e) => `${e.path}|${e.size}|${e.mtimeMs}`).join('\n');
+          if (stamp === f.audio.stamp) continue;
+          const built = this.#buildAudio(entries, images);
+          if (!built) continue;
+          f.audio = { ...built.audio, folder: true, archive: f.audio.archive };
+          f.size = built.size;
+          f.format = built.format;
+          f.hasCover = Boolean(built.audio.cover);
+          changed = true;
+        } else if (!f.audio && !f.plain && PLAYABLE.has(f.format) && files.has(f.path)) {
+          const built = this.#buildAudio([files.get(f.path)]);
+          if (built) {
+            f.audio = { ...built.audio, folder: false };
+            f.hasCover = Boolean(built.audio.cover);
+          } else {
+            f.plain = true;
+          }
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      this.syncs.clear();
+      this.#save();
+    }
   }
 
   // ------------------------------------------------------------- looking up
@@ -233,22 +446,27 @@ export class Collection {
 
   #byPath(relPath) {
     for (const book of this.books.values()) {
-      const file = book.files.find((f) => f.path === relPath);
+      const file = book.files.find((f) => f.path === relPath || f.audio?.tracks.some((t) => t.path === relPath));
       if (file) return { book, file };
     }
     return null;
   }
 
-  /** Where a collected file is on disk, for sending it to the reader app. */
-  fileOnDisk(fileId) {
+  /**
+   * Where a collected file is on disk, for sending it to the reader app.
+   * @param {string} fileId
+   * @param {number} [track] for an audiobook: which of its files, counted from 0
+   */
+  fileOnDisk(fileId, track = 0) {
     const found = this.#fileRecord(text(fileId, 40));
     if (!found) return null;
-    const abs = this.#inside(found.file.path);
+    const relPath = found.file.audio ? found.file.audio.tracks[track]?.path : found.file.path;
+    const abs = relPath && this.#inside(relPath);
     if (!abs) return null;
     try {
       const stat = fs.statSync(abs);
       if (!stat.isFile()) return null;
-      return { abs, size: stat.size, mtimeMs: Math.round(stat.mtimeMs), name: path.basename(found.file.path), format: found.file.format };
+      return { abs, size: stat.size, mtimeMs: Math.round(stat.mtimeMs), name: path.basename(relPath), format: formatOf(relPath) };
     } catch {
       return null;
     }
@@ -261,7 +479,9 @@ export class Collection {
 
   // ------------------------------------------------------------ what to show
 
-  #publicFile(file, onDisk) {
+  #publicFile(file, files) {
+    if (file.audio) return this.#publicAudio(file, files);
+    const onDisk = files.get(file.path);
     return {
       id: file.id,
       name: path.basename(file.path),
@@ -276,6 +496,42 @@ export class Collection {
     };
   }
 
+  /** An audiobook as the page and the reader app see it: one thing to play, with its files and chapters. */
+  #publicAudio(file, files) {
+    const { audio } = file;
+    const tracks = audio.tracks.map((t) => {
+      const onDisk = files.get(t.path);
+      return {
+        name: path.basename(t.path),
+        title: t.title,
+        format: formatOf(t.path),
+        size: onDisk?.size ?? t.size,
+        duration: t.duration,
+        version: `${onDisk?.size ?? t.size}-${onDisk?.mtimeMs ?? 0}`,
+        missing: !onDisk || undefined,
+      };
+    });
+    const archive = audio.archive && files.get(audio.archive);
+    return {
+      id: file.id,
+      name: path.basename(file.path),
+      path: file.path,
+      format: file.format,
+      kind: 'audiobook',
+      folder: audio.folder || undefined,
+      size: tracks.reduce((sum, t) => sum + t.size, 0),
+      addedAt: file.addedAt,
+      version: crypto.createHash('sha1').update(tracks.map((t) => t.version).join(',')).digest('hex').slice(0, 12),
+      missing: tracks.some((t) => t.missing) || undefined,
+      duration: audio.duration,
+      tracks,
+      chapters: audio.chapters,
+      skipped: audio.skipped,
+      // The archive it was unpacked from, while that is still in the folder.
+      archive: archive ? { name: archive.name, size: archive.size } : undefined,
+    };
+  }
+
   #coverStamp(book) {
     if (book.coverUrl) return crypto.createHash('sha1').update(book.coverUrl).digest('hex').slice(0, 10);
     const own = book.files.find((f) => f.hasCover);
@@ -285,9 +541,13 @@ export class Collection {
   #publicBook(book, files, account) {
     const mine = this.progress[account] || {};
     let progress = null;
+    // The ebook and the audiobook of a title each have a place; the newest is the one the title shows.
+    const places = {};
     for (const f of book.files) {
       const p = mine[f.id];
-      if (p && (!progress || p.updatedAt > progress.updatedAt)) progress = { file: f.id, ...p };
+      if (!p) continue;
+      places[f.id] = p;
+      if (!progress || p.updatedAt > progress.updatedAt) progress = { file: f.id, ...p };
     }
     return {
       id: book.id,
@@ -303,24 +563,70 @@ export class Collection {
       color: book.color || undefined,
       cover: this.#coverStamp(book) || undefined,
       addedAt: book.addedAt,
-      files: book.files.map((f) => this.#publicFile(f, files.get(f.path))),
+      files: book.files.map((f) => this.#publicFile(f, files)),
       progress: progress || undefined,
+      places: progress ? places : undefined,
     };
+  }
+
+  /**
+   * What in the download folder has no title yet. A folder of audio files is one audiobook, listed
+   * once; what else lies in such a folder (its cover, a note) is not listed at all.
+   */
+  #loose(files) {
+    const taken = this.#taken();
+    const free = [...files.values()].filter((f) => !taken.has(f.path));
+    const groups = this.#audioFolders(free);
+    const ownDirs = this.#audioDirs();
+    const out = [];
+    for (const [dir, entries] of groups) {
+      // New files in a folder that is an audiobook already join it by themselves (see #refreshAudio).
+      if (ownDirs.has(dir)) continue;
+      out.push({
+        path: dir,
+        name: path.posix.basename(dir),
+        size: entries.reduce((sum, e) => sum + e.size, 0),
+        modifiedAt: Math.max(...entries.map((e) => e.mtimeMs)),
+        format: formatOf(entries[0].name),
+        kind: 'audiobook',
+        folder: true,
+        files: entries.length,
+      });
+    }
+    for (const f of free) {
+      const format = formatOf(f.name);
+      const kind = kindOf(format);
+      const dir = audiobookDir(f.path);
+      const inAudiobook = dir && (groups.has(dir) || ownDirs.has(dir));
+      if (inAudiobook && (kind === 'audio' || kind === 'other')) continue;
+      out.push({ path: f.path, name: f.name, size: f.size, modifiedAt: f.mtimeMs, format, kind });
+    }
+    return out.sort((a, b) => b.modifiedAt - a.modifiedAt);
   }
 
   /** Everything the Collection page and the reader app show. */
   list(account) {
     const files = this.scan();
-    const taken = new Set();
-    for (const book of this.books.values()) for (const f of book.files) taken.add(f.path);
-    const loose = [...files.values()]
-      .filter((f) => !taken.has(f.path))
-      .map((f) => ({ path: f.path, name: f.name, size: f.size, modifiedAt: f.mtimeMs, format: formatOf(f.name), kind: kindOf(formatOf(f.name)) }))
-      .sort((a, b) => b.modifiedAt - a.modifiedAt);
     return {
       books: [...this.books.values()].map((b) => this.#publicBook(b, files, account)).sort((a, b) => b.addedAt - a.addedAt),
-      loose,
+      loose: this.#loose(files),
     };
+  }
+
+  /** The titles of the collection, for finding the one a new file belongs to. */
+  titles() {
+    return [...this.books.values()].map((b) => ({
+      id: b.id,
+      hardcoverId: b.hardcoverId || undefined,
+      title: b.title,
+      subtitle: b.subtitle || undefined,
+      authors: b.authors,
+      series: b.series || undefined,
+      year: b.year ?? undefined,
+      color: b.color || undefined,
+      cover: this.#coverStamp(b) || undefined,
+      has: [...new Set(b.files.map((f) => (f.audio ? 'audiobook' : f.format)))],
+    }));
   }
 
   /** Which Hardcover books are in the collection, for the marks on the Library page: id -> formats. */
@@ -332,17 +638,79 @@ export class Collection {
     return out;
   }
 
+  /** What is inside a zip, as far as an audiobook goes: its audio files and the pictures beside them. */
+  #peekArchive(abs) {
+    let zip;
+    try {
+      zip = Zip.open(abs);
+    } catch (err) {
+      return { problem: err instanceof ZipError ? err.message : 'This archive could not be opened.' };
+    }
+    try {
+      const wanted = [];
+      let audio = 0;
+      let bytes = 0;
+      for (const entry of zip.entries.values()) {
+        const base = entry.name.split('/').pop();
+        if (base.startsWith('.') || entry.name.startsWith('__MACOSX/')) continue;
+        const format = formatOf(base);
+        const isAudio = kindOf(format) === 'audio';
+        if (!isAudio && !IMAGE.has(format)) continue;
+        wanted.push(entry.name);
+        bytes += entry.size;
+        if (isAudio) audio += 1;
+      }
+      return { audio, bytes, wanted, protected: wanted.some((name) => zip.entries.get(name).encrypted) };
+    } finally {
+      zip.close();
+    }
+  }
+
   /**
-   * What a loose file says about itself, and the words to look it up with.
-   * @returns {{path: string, name: string, format: string, embedded: object|null, query: string, problem?: string}}
+   * What a loose file, or a loose folder of audio files, says about itself, and the words to look it up with.
+   * @returns {{path: string, name: string, format: string, kind: string, size: number, embedded: object|null,
+   *   query: string, problem?: string,
+   *   audiobook?: {files: number, duration: number, skipped?: number, parts?: Array<{path: string, name: string}>},
+   *   unpack?: {files: number, bytes: number}}}
+   *   `audiobook`: it can be played as one. `parts`: other loose files that look like the rest of it.
+   *   `unpack`: an archive that holds an audiobook, which is unpacked when it is added.
    */
   describeFile(relPath) {
     const abs = this.#inside(relPath);
-    const known = abs && this.scan().get(path.relative(this.downloadDir, abs).split(path.sep).join('/'));
-    if (!known) throw new CollectionError('That file is no longer in the download folder.', 404);
+    const files = this.scan();
+    const rel = abs ? path.relative(this.downloadDir, abs).split(path.sep).join('/') : '';
+    const known = rel && files.get(rel);
+
+    if (!known) {
+      // Not a file: perhaps a folder of audio files, which is one audiobook.
+      const { entries, images } = rel ? this.#folderContents(rel, files) : { entries: [] };
+      const taken = this.#taken();
+      const free = entries.filter((e) => !taken.has(e.path));
+      if (!free.length) throw new CollectionError('That file is no longer in the download folder.', 404);
+      const built = this.#buildAudio(free, images);
+      const name = path.posix.basename(rel);
+      const out = {
+        path: rel, name, format: formatOf(free[0].name), kind: 'audiobook', folder: true,
+        size: free.reduce((sum, e) => sum + e.size, 0), embedded: null, query: folderQuery(name),
+      };
+      if (!built) {
+        out.problem = `None of the ${free.length === 1 ? 'audio in this folder' : `${free.length} audio files in this folder`} can be played: ${this.#probe(free[0]).error}`;
+        return out;
+      }
+      out.audiobook = { files: built.audio.tracks.length, duration: built.audio.duration, skipped: built.audio.skipped };
+      if (built.facts.title) {
+        out.embedded = { title: built.facts.title, authors: built.facts.authors, series: null, year: built.facts.year, hasCover: Boolean(built.audio.cover) };
+        out.query = `${built.facts.title} ${built.facts.authors[0] || ''}`.trim();
+      }
+      return out;
+    }
+
     const format = formatOf(known.name);
+    const kind = kindOf(format);
     let embedded = null;
     let problem;
+    let audiobook;
+    let unpack;
     if (format === 'epub') {
       try {
         const meta = readEpub(abs);
@@ -350,38 +718,49 @@ export class Collection {
       } catch (err) {
         problem = err instanceof EpubError ? err.message : 'This epub could not be read.';
       }
+    } else if (kind === 'audio') {
+      const built = this.#buildAudio([known]);
+      if (built) {
+        // Other loose files beside it whose names differ only in a number are the rest of the same book.
+        const taken = this.#taken();
+        const skeleton = partSkeleton(known.name);
+        const parts = [...files.values()]
+          .filter((f) => f.path !== known.path && !taken.has(f.path) && dirOf(f.path) === dirOf(known.path) && partSkeleton(f.name) === skeleton && /\d/.test(f.name))
+          .sort((x, y) => natural.compare(x.path, y.path))
+          .slice(0, MAX_TRACKS)
+          .map((f) => ({ path: f.path, name: f.name, size: f.size }));
+        audiobook = { files: 1, duration: built.audio.duration, parts: parts.length ? parts : undefined };
+        if (built.facts.title) embedded = { title: built.facts.title, authors: built.facts.authors, series: null, year: built.facts.year, hasCover: Boolean(built.audio.cover) };
+      } else {
+        problem = this.#probe(known).error;
+      }
+    } else if (format === 'zip') {
+      const inside = this.#peekArchive(abs);
+      if (inside.problem) problem = inside.problem;
+      else if (inside.audio && inside.protected) problem = 'This archive is protected with a password, so it cannot be unpacked here.';
+      else if (inside.audio) unpack = { files: inside.audio, bytes: inside.bytes };
     }
     const query = embedded?.title
       ? `${embedded.title} ${embedded.authors[0] || ''}`.trim()
       : nameQuery(known.name);
-    return { path: known.path, name: known.name, format, kind: kindOf(format), size: known.size, embedded, query, problem };
+    return {
+      path: known.path, name: known.name, format, kind: audiobook || unpack ? 'audiobook' : kind, size: known.size,
+      embedded, query, problem, audiobook, unpack,
+    };
   }
 
   // -------------------------------------------------------------- changing
 
-  /**
-   * Tie a file in the download folder to a title.
-   *
-   * @param {string} relPath the file, as a path inside the download folder
-   * @param {object} title   `{hardcoverId, ...facts}` for a Hardcover book, or `{...facts}` typed in or
-   *                         taken from the file; with neither title nor id, the file's own details are used
-   * @returns {object} the book as stored
-   */
-  attach(relPath, title = {}) {
-    const info = this.describeFile(relPath);
-    const existing = this.#byPath(info.path);
-    if (existing) this.#detachRecord(existing.book, existing.file, { keepProgress: true });
-
+  /** The title a file is to be tied to: one that is there already, or a new one. */
+  #titleFor(title, fallback) {
     const hardcoverId = Number.isInteger(title.hardcoverId) && title.hardcoverId > 0 ? title.hardcoverId : null;
-    let facts;
-    if (hardcoverId || text(title.title)) {
-      facts = bookFacts(title);
-    } else {
-      // No title given: the file speaks for itself.
-      const e = info.embedded;
-      facts = bookFacts(e?.title ? e : { title: nameQuery(info.name) });
+    // Said outright: this title of the collection, such as the one whose ebook is there already.
+    if (typeof title.book === 'string' && title.book) {
+      const book = this.books.get(title.book);
+      if (!book) throw new CollectionError('That title is no longer in the collection.', 404);
+      return book;
     }
-
+    const facts = hardcoverId || text(title.title) ? bookFacts(title) : bookFacts(fallback());
     let book = hardcoverId ? this.byHardcoverId(hardcoverId) : null;
     if (!book && !hardcoverId) {
       const key = titleKey(facts);
@@ -390,25 +769,203 @@ export class Collection {
     if (book) {
       // A known title gets another file. Fresh facts from Hardcover replace the old ones.
       if (hardcoverId) Object.assign(book, facts);
-    } else {
-      book = { id: `b${++this.seq}`, hardcoverId, ...facts, addedAt: Date.now(), files: [] };
-      this.books.set(book.id, book);
+      return book;
     }
-    const file = {
-      id: existing?.file.id || `f${++this.seq}`,
-      path: info.path,
-      size: info.size,
-      format: info.format,
-      hasCover: Boolean(info.embedded?.hasCover),
-      addedAt: Date.now(),
-    };
-    book.files.push(file);
+    book = { id: `b${++this.seq}`, hardcoverId, ...facts, addedAt: Date.now(), files: [] };
+    this.books.set(book.id, book);
+    return book;
+  }
+
+  /**
+   * Tie a file in the download folder to a title. A folder of audio files, or an audio file with
+   * its other parts, is tied as one audiobook.
+   *
+   * @param {string} relPath the file or folder, as a path inside the download folder
+   * @param {object} title   `{book}` for a title of the collection, `{hardcoverId, ...facts}` for a Hardcover
+   *                         book, or `{...facts}` typed in or taken from the file; with none of these, the
+   *                         file's own details are used
+   * @param {object} [o]
+   * @param {string[]} [o.parts]   other loose audio files that are the rest of this audiobook
+   * @param {string} [o.archive]   the archive this folder was unpacked from, kept with it
+   * @returns {object} the book as stored
+   */
+  attach(relPath, title = {}, o = {}) {
+    const info = this.describeFile(relPath);
+    const files = this.scan();
+
+    // An audiobook: the files it is made of, in playing order.
+    let built = null;
+    if (info.folder) {
+      const { entries, images } = this.#folderContents(info.path, files);
+      const taken = this.#taken();
+      built = this.#buildAudio(entries.filter((e) => !taken.has(e.path)), images);
+      if (!built) throw new CollectionError(info.problem || 'Nothing in this folder can be played.');
+    } else if (info.audiobook) {
+      const wanted = new Set([info.path]);
+      const taken = this.#taken();
+      // A part of an audiobook that is given another title takes the rest of that audiobook along.
+      const whole = this.#byPath(info.path)?.file.audio;
+      if (whole && !whole.folder) for (const t of whole.tracks) if (files.has(t.path)) wanted.add(t.path);
+      for (const part of Array.isArray(o.parts) ? o.parts.slice(0, MAX_TRACKS) : []) {
+        const entry = files.get(text(part, 1000));
+        if (entry && !taken.has(entry.path) && kindOf(formatOf(entry.name)) === 'audio') wanted.add(entry.path);
+      }
+      built = this.#buildAudio([...wanted].map((p) => files.get(p)).sort((a, b) => natural.compare(a.path, b.path)));
+    }
+
+    const existing = info.folder ? null : this.#byPath(info.path);
+    if (existing) this.#detachRecord(existing.book, existing.file, { keepProgress: true });
+
+    const book = this.#titleFor(title, () => {
+      // No title given: the file speaks for itself.
+      const e = info.embedded;
+      return e?.title ? e : { title: info.folder ? folderQuery(info.name) : nameQuery(info.name) };
+    });
+
+    // Loose parts that arrive one at a time (a book asked for file by file) end up as one audiobook.
+    const growing = built && !info.folder ? book.files.find((f) => f.audio && !f.audio.folder) : null;
+    if (growing) {
+      const all = new Map(growing.audio.tracks.filter((t) => files.has(t.path)).map((t) => [t.path, files.get(t.path)]));
+      for (const t of built.audio.tracks) all.set(t.path, files.get(t.path));
+      const joined = this.#buildAudio([...all.values()].sort((a, b) => natural.compare(a.path, b.path)));
+      growing.audio = { ...joined.audio, folder: false };
+      growing.path = joined.audio.tracks[0].path;
+      growing.size = joined.size;
+      growing.format = joined.format;
+      growing.hasCover = Boolean(joined.audio.cover);
+    } else {
+      const file = {
+        id: existing?.file.id || `f${++this.seq}`,
+        path: info.path,
+        size: built ? built.size : info.size,
+        format: built ? built.format : info.format,
+        hasCover: built ? Boolean(built.audio.cover) : Boolean(info.embedded?.hasCover),
+        addedAt: Date.now(),
+      };
+      if (built) {
+        file.audio = { ...built.audio, folder: Boolean(info.folder), archive: info.folder && o.archive ? o.archive : undefined };
+        if (!info.folder) file.path = built.audio.tracks[0].path;
+      }
+      book.files.push(file);
+    }
+    this.syncs.delete(book.id);
     this.#changed();
     return book;
   }
 
+  /**
+   * Unpack the audiobook inside a zip into a folder beside it. Only the audio files and the
+   * pictures come out. The archive itself is left as it is.
+   * @returns {Promise<string>} the new folder, as a path inside the download folder
+   */
+  unpack(relPath) {
+    const abs = this.#inside(relPath);
+    const rel = abs ? path.relative(this.downloadDir, abs).split(path.sep).join('/') : '';
+    if (!rel || !this.scan().has(rel)) return Promise.reject(new CollectionError('That file is no longer in the download folder.', 404));
+    let job = this.unpacking.get(rel);
+    if (!job) {
+      job = this.#unpack(abs, rel).finally(() => this.unpacking.delete(rel));
+      this.unpacking.set(rel, job);
+    }
+    return job;
+  }
+
+  async #unpack(abs, rel) {
+    const inside = this.#peekArchive(abs);
+    if (inside.problem) throw new CollectionError(inside.problem);
+    if (!inside.audio) throw new CollectionError('There are no audio files in this archive.');
+    if (inside.protected) throw new CollectionError('This archive is protected with a password, so it cannot be unpacked here.');
+    try {
+      const free = fs.statfsSync(this.downloadDir);
+      if (free.bavail * free.bsize < inside.bytes + SPARE_BYTES) {
+        throw new CollectionError('There is not enough room on the disk to unpack this archive.', 507);
+      }
+    } catch (err) {
+      if (err instanceof CollectionError) throw err;
+      // the room cannot be told here: try, and fail if it runs out
+    }
+
+    // When everything in the archive sits in one folder, that folder is not repeated inside the new one.
+    const tops = new Set(inside.wanted.map((name) => (name.includes('/') ? name.slice(0, name.indexOf('/')) : '')));
+    const top = tops.size === 1 ? [...tops][0] : '';
+    const strip = top ? top.length + 1 : 0;
+
+    const parent = path.dirname(abs);
+    const stem = path.basename(abs, path.extname(abs)).replace(/\s*\(audiobook\)\s*$/i, '').trim() || 'Audiobook';
+    let target = path.join(parent, stem);
+    for (let i = 2; fs.existsSync(target); i += 1) target = path.join(parent, `${stem} (${i})`);
+    // Unpacked out of sight first: a folder half full is never taken for an audiobook.
+    const work = path.join(parent, `.unpacking-${crypto.randomBytes(4).toString('hex')}`);
+    const zip = Zip.open(abs);
+    try {
+      fs.mkdirSync(work, { recursive: true });
+      for (const name of inside.wanted) {
+        // Every part of the name is made safe, so nothing can be written outside the new folder.
+        const parts = name.slice(strip).split('/').map((part) => part.replace(/[\0-\x1f<>:"|?*\\]/g, '_').trim()).filter((part) => part && part !== '.' && part !== '..');
+        if (!parts.length) continue;
+        const out = path.join(work, ...parts);
+        if (!out.startsWith(work + path.sep)) continue;
+        fs.mkdirSync(path.dirname(out), { recursive: true });
+        await zip.extract(name, out);
+      }
+      fs.renameSync(work, target);
+    } catch (err) {
+      fs.rmSync(work, { recursive: true, force: true });
+      if (err instanceof ZipError) throw new CollectionError(`The archive could not be unpacked: ${err.message}`);
+      if (err.code === 'ENOSPC') throw new CollectionError('The disk filled up while unpacking this archive.', 507);
+      throw err;
+    } finally {
+      zip.close();
+    }
+    this.scan({ force: true });
+    return path.relative(this.downloadDir, target).split(path.sep).join('/');
+  }
+
+  /**
+   * Tie a file to a title, unpacking it first when it is an archive with an audiobook inside.
+   * @param {object} [o] as for attach(), and `keepArchive`: leave the archive in the folder once it is unpacked
+   * @returns {Promise<object>} the book as stored
+   */
+  async attachAny(relPath, title = {}, o = {}) {
+    const info = this.describeFile(relPath);
+    if (!info.unpack) return this.attach(relPath, title, o);
+    const folder = await this.unpack(info.path);
+    let book;
+    try {
+      book = this.attach(folder, title, { archive: info.path });
+    } catch (err) {
+      // Nothing in it could be played after all: the folder that was just made goes again.
+      fs.rmSync(this.#inside(folder), { recursive: true, force: true });
+      this.scan({ force: true });
+      throw err;
+    }
+    if (!o.keepArchive) {
+      const record = book.files.find((f) => f.audio?.archive === info.path);
+      if (record) this.dropArchive(record.id);
+    }
+    return book;
+  }
+
+  /** Delete the archive an audiobook was unpacked from. The audiobook itself stays. */
+  dropArchive(fileId) {
+    const found = this.#fileRecord(text(fileId, 40));
+    const archive = found?.file.audio?.archive;
+    if (!archive) throw new CollectionError('That audiobook has no archive in the folder any more.', 404);
+    const abs = this.#inside(archive);
+    // Only ever the zip that was unpacked, and only while the audiobook it became is whole.
+    const files = this.scan({ force: true });
+    if (found.file.audio.tracks.some((t) => !files.has(t.path))) {
+      throw new CollectionError('Some of the unpacked files are missing, so the archive is kept.');
+    }
+    if (abs && formatOf(archive) === 'zip') fs.rmSync(abs, { force: true });
+    delete found.file.audio.archive;
+    this.scan({ force: true });
+    this.#changed();
+  }
+
   #detachRecord(book, file, { keepProgress = false } = {}) {
     book.files = book.files.filter((f) => f !== file);
+    this.syncs.delete(book.id);
     if (!keepProgress) for (const mine of Object.values(this.progress)) delete mine[file.id];
     if (!book.files.length) {
       this.books.delete(book.id);
@@ -447,12 +1004,13 @@ export class Collection {
   }
 
   /**
-   * A download finished. If it was asked for from a book's page, tie it to that book.
+   * A download finished. If it was asked for from a book's page, tie it to that book. An archive
+   * with an audiobook inside is unpacked for it (and kept; it can be deleted from the book's page).
    * @param {{command: string, file: string}} item the finished queue entry
    * @param {(hardcoverId: number, account: string) => object | null} findBook the book's facts
-   * @returns {object | null} the book it was added to
+   * @returns {Promise<object | null>} the book it was added to
    */
-  downloaded(item, findBook) {
+  async downloaded(item, findBook) {
     const entry = item.command && this.expected.get(item.command);
     if (!entry || !item.file) return null;
     this.expected.delete(item.command);
@@ -463,7 +1021,7 @@ export class Collection {
     }
     try {
       this.scan({ force: true });
-      return this.attach(item.file, { ...facts, hardcoverId: entry.hardcoverId });
+      return await this.attachAny(item.file, { ...facts, hardcoverId: entry.hardcoverId }, { keepArchive: true });
     } catch (err) {
       console.error(`Could not add "${item.file}" to the collection: ${err.message}`);
       this.#save();
@@ -499,6 +1057,9 @@ export class Collection {
     if (typeof l.href === 'string') locator.href = l.href.slice(0, 500);
     if (Number.isFinite(l.inner) && l.inner >= 0 && l.inner <= 1) locator.inner = l.inner;
     if (typeof l.chapter === 'string') locator.chapter = l.chapter.slice(0, 200);
+    // An audiobook: the second of the whole recording, and which of its files that is in.
+    if (Number.isFinite(l.position) && l.position >= 0) locator.position = Math.round(l.position * 100) / 100;
+    if (Number.isInteger(l.track) && l.track >= 0) locator.track = l.track;
 
     mine[found.file.id] = {
       fraction,
@@ -509,6 +1070,36 @@ export class Collection {
     };
     this.#changed();
     return mine[found.file.id];
+  }
+
+  // ------------------------------------------------- reading and listening
+
+  /**
+   * How a title's ebook and its audiobook go together, so that the place in one can be found in
+   * the other. Worked out once and kept while both stay as they are.
+   * @returns {{ebook: string, audio: string, quality: 'chapters'|'rough', matched: number, chapters: number,
+   *   duration: number, points: Array<[number, number]>, key: string} | null} null when the title has not got both
+   */
+  sync(bookId) {
+    const book = this.books.get(text(bookId, 40));
+    if (!book) return null;
+    const files = this.scan();
+    const ebook = book.files.find((f) => f.format === 'epub' && files.has(f.path));
+    const audio = book.files.find((f) => f.audio && f.audio.tracks.every((t) => files.has(t.path)));
+    if (!ebook || !audio) return null;
+    const onDisk = files.get(ebook.path);
+    const key = crypto.createHash('sha1').update(`2|${ebook.id}|${onDisk.size}|${onDisk.mtimeMs}|${audio.id}|${audio.audio.stamp}`).digest('hex').slice(0, 16);
+    const known = this.syncs.get(book.id);
+    if (known?.key === key) return known.sync;
+    let sync = null;
+    try {
+      const built = buildSync(readEpubStructure(this.#inside(ebook.path)), { duration: audio.audio.duration, chapters: audio.audio.chapters });
+      sync = { ebook: ebook.id, audio: audio.id, ...built, duration: audio.audio.duration, key };
+    } catch (err) {
+      if (!(err instanceof EpubError)) console.error(`Could not line up "${book.title}" with its audiobook: ${err.message}`);
+    }
+    this.syncs.set(book.id, { key, sync });
+    return sync;
   }
 
   // ----------------------------------------------------------------- covers
@@ -551,17 +1142,33 @@ export class Collection {
       const fetched = await this.fetchCover(book.coverUrl, stem);
       if (fetched) return fetched;
     }
+    const keep = (data, ext, type) => {
+      // Kept under the stamp that was asked for, so it is found again next time.
+      const tmp = `${stem}.tmp-${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(tmp, data);
+      fs.renameSync(tmp, stem + ext);
+      return { file: stem + ext, type };
+    };
     for (const f of book.files) {
       if (!f.hasCover) continue;
-      const abs = this.#inside(f.path);
       try {
-        const { cover } = readEpub(abs, { cover: true });
+        if (f.audio) {
+          // The picture inside one of the audio files, or the one lying next to them.
+          const { cover } = f.audio;
+          if (cover?.image) {
+            const format = formatOf(cover.image);
+            const abs = this.#inside(cover.image);
+            if (!abs || !IMAGE_TYPES[format] || fs.statSync(abs).size > 12 * 1024 * 1024) continue;
+            return keep(fs.readFileSync(abs), format === 'jpeg' ? '.jpg' : `.${format}`, IMAGE_TYPES[format]);
+          }
+          const track = f.audio.tracks[cover?.track ?? 0];
+          const { art } = readAudio(this.#inside(track.path), { art: true });
+          if (!art) continue;
+          return keep(art.data, art.ext, art.type);
+        }
+        const { cover } = readEpub(this.#inside(f.path), { cover: true });
         if (!cover) continue;
-        // Kept under the stamp that was asked for, so it is found again next time.
-        const tmp = `${stem}.tmp-${crypto.randomBytes(4).toString('hex')}`;
-        fs.writeFileSync(tmp, cover.data);
-        fs.renameSync(tmp, stem + cover.ext);
-        return { file: stem + cover.ext, type: cover.type };
+        return keep(cover.data, cover.ext, cover.type);
       } catch {
         // try the next file
       }

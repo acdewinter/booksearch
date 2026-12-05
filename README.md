@@ -107,6 +107,19 @@ Good to know:
   book in the collection shows them, with **Save** to download one to the
   computer you are at, **Untie** to take a file off its title, and **Find
   more files** to look in the lists again.
+- **Audiobooks** are added the same way. A folder of audio files counts as one
+  audiobook (folders named CD 1, Disc 2 and so on inside it are taken along
+  in order), and so does a single `.m4b` or `.mp3`. Loose parts lying side by
+  side in the download folder are offered together. When you say which book
+  it is, the titles already in your collection come first: pick the one that
+  has the ebook and the audiobook is added to it, or pick or type another and
+  it becomes a title of its own.
+- An audiobook that arrives as a `.zip` is unpacked into a folder beside it
+  when you add it, since nothing can play out of an archive. The archive is
+  deleted afterwards unless you untick that; one that was unpacked for a book
+  you asked for from your Library is kept, with **Delete the archive** on
+  the title. `.rar` archives are not unpacked: unpack those yourself, into a
+  folder of their own.
 - Files stay where they are in the download folder. The collection only
   remembers which file is which book, so removing a book from it deletes
   nothing. A file you rename or move keeps its title; a file you delete is
@@ -118,10 +131,11 @@ Good to know:
 
 ### Reading on your phone
 
-**Shelfmark Reader** is an Android app for the epubs in your collection. It
-lists them with their covers, brings the ones you pick onto the phone so they
-can be read without a connection, and tells Shelfmark how far you are, which
-the Collection page then shows.
+**Shelfmark Reader** is an Android app for the epubs and audiobooks in your
+collection. It lists them with their covers, brings the ones you pick onto
+the phone so they can be read or listened to without a connection, and tells
+Shelfmark how far you are, which the Collection page then shows. For a title
+that has both, it carries your place from the text to the recording and back.
 
 Getting it going:
 
@@ -132,7 +146,7 @@ Getting it going:
 3. Type both into the app. Or do step 2 in the phone's own browser and press
    **Open in the reader app**: the app opens already paired.
 
-A paired phone can read the collection, fetch its files and report progress,
+A paired phone can read the collection, fetch and play its files and report progress,
 and nothing else: it cannot search the lists, ask for files or see the IRC
 side. The **Reader app** dialog lists the paired devices and removes any of
 them, which ends that phone's access at once. A Shelfmark without any
@@ -154,6 +168,42 @@ In the app:
   twenty seconds or so and when you leave the book. Without a connection it
   is sent the next time there is one. If the book was read further somewhere
   else, opening it offers to go there.
+
+Audiobooks, which have a small pair of headphones on their cover:
+
+- **Touch an audiobook** for the player. It plays straight from Shelfmark, so
+  nothing has to be fetched first; **⋮ → Download to this phone** keeps the
+  whole audiobook on the phone for listening without a connection.
+- **The player** has play and pause, two buttons that skip back and on (15
+  and 30 seconds unless you change them), the chapter before and after, and
+  a slider over the chapter or the whole book (touch the words under it to
+  switch). Below those: the **speed** (half to three times, the voice keeps
+  its pitch), a **sleep timer** (minutes, or the end of the chapter; the
+  voice fades out), the **chapters**, **bookmarks**, and, for a title with an
+  ebook, **Read**. **⋮ → How it plays** has the length of the skips, starting
+  a little earlier after a pause, and shortening silences.
+- **It goes on playing** with the screen off or another app open, with its
+  buttons in the notification and on the lock screen. A headset's buttons
+  work: next and previous go by chapter. Pulling the headphones out pauses.
+  The first time something is played, Android asks whether the app may show
+  that notification.
+- **Reading and listening in step.** For a title with both an ebook and an
+  audiobook, the headphones in the reader's top bar play the recording from
+  the page you are on, and **Read** in the player opens the text at what you
+  were hearing. Touching the title on the shelf opens whichever of the two
+  you used last (touch and hold for the other), and if you got further in
+  the other one since, it offers to go there.
+
+  How close this lands: Shelfmark pairs the chapters of the recording with
+  the chapters of the book by their names and lengths, and inside a chapter
+  goes by how far through it you are. That is usually the right page or the
+  one next to it, not the exact word; a narrator who speeds up, a long
+  quotation or an abridged recording moves it. The title's entry on the
+  Collection page says whether the chapters were found. When they were not
+  (a recording that is one long file without chapter marks, say), the place
+  is carried over only roughly, by how far through the whole book you are.
+- Bookmarks and the player's settings stay on the phone. Where you are is
+  sent to Shelfmark like reading progress.
 
 ### Downloading over IRC
 
@@ -343,7 +393,13 @@ in the data folder.
 - `server/collection/store.js` is the collection: which file in the download
   folder is which title, and how far each was read. `routes.js` next to it is
   its part of the web API, including what the reader app uses. `server/epub.js`
-  reads an epub's own title, author and cover, with `server/zip.js` to open it.
+  reads an epub's own title, author, cover and chapters, with `server/zip.js`
+  to open it (and to unpack an audiobook that came as an archive).
+- `server/audio.js` reads what an audio file says about itself: how long it
+  is, its title, chapters and cover, for MP3, M4B/M4A, FLAC, Ogg and WAV.
+  `server/sync.js` pairs the chapters of an audiobook with those of the epub
+  of the same title, which is what lets the reader app carry your place from
+  one to the other.
 - Pairing a phone lives in `server/auth.js`, next to the sessions.
 - `server/irc/client.js` is the IRC connection, `server/irc/dcc.js` receives
   one file, and `server/irc/manager.js` ties them to the queue and the
@@ -363,8 +419,11 @@ in the data folder.
 - `android/` is the reader app. `data/Api.kt` talks to the server and
   `data/Library.kt` keeps what the phone knows; `epub/EpubBook.kt` opens a
   book; `reader/` shows it (the web view that serves the book out of the epub,
-  the screen's brightness and colour, the settings); `ui/` is the list of
-  books and the pairing screen.
+  the screen's brightness and colour, the settings); `audio/` plays
+  audiobooks (`Playback.kt` is the player's state, `PlaybackService.kt` keeps
+  it going in the background, `PlayerScreen.kt` is what you see); `ui/` is
+  the list of books and the pairing screen. Playing uses Google's Media3
+  library, the app's one dependency beyond Android's own.
 
 ## Tests
 
@@ -375,10 +434,15 @@ npm test
 The IRC tests run against the practice server in `dev/fake-irc.js` and the
 Hardcover tests against the one in `dev/fake-hardcover.js`, so they need no
 network. The reader app has tests of its own (opening epubs, tidy and
-awkward ones), which `android/build-apk.sh` runs before it builds.
+awkward ones, and places in audiobooks), which `android/build-apk.sh` runs
+before it builds.
 
 `node dev/make-epub.js "data/downloads/Practice Book.epub"` writes a small
 epub into the download folder, to try the collection and the reader app with.
+`node dev/make-audio.js "data/downloads/Practice Book (audiobook)"` writes a
+folder of twelve short audio files, "Chapter 1" to "Chapter 12", that go with
+it: add both to the same title to try reading and listening in step. (They
+hold a ticking, not the text read aloud.)
 
 ## Fonts
 

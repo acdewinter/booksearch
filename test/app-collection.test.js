@@ -7,7 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { startApp } from '../dev/app-harness.js';
+import { makeMp3 } from '../dev/make-audio.js';
 import { makeEpub } from '../dev/make-epub.js';
+import { makeZip } from '../server/zip.js';
 
 const MORT_FILE = 'Pratchett, Terry - Discworld 04 - Mort.epub';
 
@@ -18,7 +20,10 @@ async function signedIn(t, env = {}, fakeOptions = {}, start = '/auth/hardcover'
   const v = app.visit();
   await v.follow(start);
   await app.library(v);
-  const put = (name, data) => fs.writeFileSync(path.join(downloads, name), data);
+  const put = (name, data) => {
+    fs.mkdirSync(path.dirname(path.join(downloads, name)), { recursive: true });
+    fs.writeFileSync(path.join(downloads, name), data);
+  };
   return { app, v, put, downloads };
 }
 
@@ -207,4 +212,68 @@ test('wrong pairing codes are slowed down, and an open app needs no code', async
   const open = await startApp(t, { HARDCOVER_CLIENT_ID: '', HARDCOVER_CLIENT_SECRET: '' });
   assert.equal((await device(open.base).get('/api/collection')).status, 200);
   assert.equal((await device(open.base).post('/api/pair', { code: 'ZZZZ-ZZZZ' })).status, 409);
+});
+
+test('an audiobook is added to the title of its ebook, and the reader app plays and syncs it', async (t) => {
+  const { app, v, put, downloads } = await signedIn(t);
+  put(MORT_FILE, makeEpub({ title: 'Mort', author: 'Pratchett, Terry', chapters: 3 }));
+  const tracks = [1, 2, 3].map((i) => makeMp3({ seconds: 120 + i * 10, title: `Chapter ${i}`, album: 'Mort', artist: 'Terry Pratchett' }));
+  const zipName = 'Pratchett, Terry - Discworld 04 - Mort (audiobook).zip';
+  put(zipName, makeZip(tracks.map((data, i) => ({ name: `Mort/0${i + 1}.mp3`, data }))));
+  put('Rachel Aaron - Nice Dragons/01.mp3', makeMp3({ seconds: 60, album: 'Nice Dragons Finish Last', artist: 'Rachel Aaron' }));
+  put('Rachel Aaron - Nice Dragons/02.mp3', makeMp3({ seconds: 60, album: 'Nice Dragons Finish Last', artist: 'Rachel Aaron' }));
+
+  const first = await v.json(`/api/collection/describe?path=${encodeURIComponent(MORT_FILE)}`);
+  await v.post('/api/collection/attach', { path: MORT_FILE, hardcoverId: first.guesses[0].id });
+  const mort = (await v.json('/api/collection')).books[0];
+
+  // The archive says it holds an audiobook, and the title it belongs to is offered first.
+  const info = await v.json(`/api/collection/describe?path=${encodeURIComponent(zipName)}`);
+  assert.deepEqual([info.kind, info.unpack.files], ['audiobook', 3]);
+  assert.deepEqual(info.mine.map((b) => [b.bookId, b.title, b.has]), [[mort.id, 'Mort', ['epub']]]);
+  assert.deepEqual((await v.json('/api/collection/lookup?q=mort')).mine.map((b) => b.bookId), [mort.id]);
+
+  assert.equal((await v.post('/api/collection/attach', { path: zipName, book: 'b999' })).status, 404);
+  assert.equal((await v.post('/api/collection/attach', { path: zipName, book: mort.id, keepArchive: true })).status, 200);
+  let data = await v.json('/api/collection');
+  assert.equal(data.books.length, 1);
+  const [ebook, audio] = data.books[0].files;
+  assert.deepEqual([audio.kind, audio.tracks.length, Math.round(audio.duration), audio.archive.name], ['audiobook', 3, 420, zipName]);
+  assert.deepEqual(data.loose.map((f) => [f.name, f.kind, f.files]), [['Rachel Aaron - Nice Dragons', 'audiobook', 2]]);
+  assert.equal((await v.post('/api/collection/drop-archive', { file: audio.id })).status, 200);
+  assert.equal(fs.existsSync(path.join(downloads, zipName)), false);
+  assert.equal((await v.post('/api/collection/drop-archive', { file: audio.id })).status, 404);
+
+  // An audiobook by itself: its own title, found in the library by what its files say.
+  const folder = await v.json(`/api/collection/describe?path=${encodeURIComponent('Rachel Aaron - Nice Dragons')}`);
+  assert.deepEqual([folder.kind, folder.audiobook.files, folder.embedded.title], ['audiobook', 2, 'Nice Dragons Finish Last']);
+  assert.deepEqual(folder.guesses.map((g) => g.title), ['Nice Dragons Finish Last']);
+  assert.equal((await v.post('/api/collection/attach', { path: 'Rachel Aaron - Nice Dragons', hardcoverId: folder.guesses[0].id })).status, 200);
+  data = await v.json('/api/collection');
+  assert.deepEqual(data.books.map((b) => [b.title, b.files.map((f) => f.kind)]).sort(), [['Mort', ['ebook', 'audiobook']], ['Nice Dragons Finish Last', ['audiobook']]]);
+  assert.deepEqual(data.loose, []);
+
+  // The reader app: each file of the audiobook, whole or from a place in it, as a player asks for it.
+  const made = await (await v.post('/api/devices/code')).json();
+  const phone = device(app.base, (await (await device(app.base).post('/api/pair', { code: made.code, name: 'Pixel' })).json()).token);
+  const second = await phone.get(`/api/collection/file?id=${audio.id}&track=1`);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('content-type'), 'audio/mpeg');
+  assert.deepEqual(Buffer.from(await second.arrayBuffer()), tracks[1]);
+  const part = await phone.get(`/api/collection/file?id=${audio.id}&track=2`, { Range: 'bytes=1000-1999' });
+  assert.equal(part.status, 206);
+  assert.deepEqual(Buffer.from(await part.arrayBuffer()), tracks[2].subarray(1000, 2000));
+  assert.equal((await phone.get(`/api/collection/file?id=${audio.id}&track=3`)).status, 404);
+
+  // How the two go together, and where each was left.
+  const { sync } = await phone.json(`/api/collection/sync?book=${mort.id}`);
+  assert.deepEqual([sync.ebook, sync.audio, sync.quality, sync.matched], [ebook.id, audio.id, 'chapters', 3]);
+  assert.ok(Math.abs(sync.points.at(-1)[1] - sync.duration) < 0.01);
+  assert.equal((await phone.json('/api/collection/sync?book=b999')).sync, null);
+  const heard = await phone.post('/api/collection/progress', { file: audio.id, fraction: 0.5, updatedAt: Date.now() - 500, locator: { position: 210, track: 1, chapter: 'Chapter 2' } });
+  assert.deepEqual((await heard.json()).progress.locator, { chapter: 'Chapter 2', position: 210, track: 1 });
+  await phone.post('/api/collection/progress', { file: ebook.id, fraction: 0.2, updatedAt: Date.now() - 5000, locator: { spine: 0, inner: 0.6 } });
+  const seen = (await v.json('/api/collection')).books.find((b) => b.id === mort.id).progress;
+  assert.deepEqual([seen.file, seen.fraction], [audio.id, 0.5], 'the newest of the two is the one shown');
+  assert.equal((await phone.post('/api/collection/drop-archive', { file: audio.id })).status, 403);
 });

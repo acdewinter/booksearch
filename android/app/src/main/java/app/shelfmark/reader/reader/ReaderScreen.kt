@@ -104,24 +104,29 @@ fun ReaderColors(theme: ReaderTheme, content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, typography = MaterialTheme.typography, content = content)
 }
 
+/**
+ * @param startAt  where to open the book (how far through it, 0 to 1) when coming from its audiobook
+ * @param onListen go on in the audiobook from this second of it; null when the title has none
+ */
 @Composable
-fun ReaderScreen(book: Book, onClose: () -> Unit) {
+fun ReaderScreen(book: Book, startAt: Double? = null, onClose: () -> Unit, onListen: ((Double) -> Unit)? = null) {
+    val file = book.file ?: return
     val context = LocalContext.current
     val activity = context as Activity
     val scope = rememberCoroutineScope()
     var problem by remember { mutableStateOf<String?>(null) }
 
     // Opening the epub reads its table of contents: done off the main thread.
-    val state by produceState<ReaderState?>(null, book.file.id) {
+    val state by produceState<ReaderState?>(null, file.id) {
         val epub = withContext(Dispatchers.IO) {
             try {
-                EpubBook(Library.bookFile(book.file.id))
+                EpubBook(Library.bookFile(file.id))
             } catch (e: EpubException) {
                 problem = e.message
                 null
             }
         }
-        value = epub?.let { ReaderState(context.applicationContext, book, it, scope) }
+        value = epub?.let { ReaderState(context.applicationContext, book, it, scope, startAt) }
     }
 
     DisposableEffect(state) {
@@ -218,7 +223,16 @@ fun ReaderScreen(book: Book, onClose: () -> Unit) {
                 }
             }
 
-            Chrome(reader, book, cutout.value, onClose)
+            // The place in the audiobook that goes with the top of this page.
+            val listen: (() -> Unit)? = if (onListen == null || book.audio == null) null else ({
+                val audio = book.audio
+                reader.place { place ->
+                    val to = (Library.knownSync(book)?.toAudio(place) ?: (place * audio.duration)).coerceIn(0.0, audio.duration)
+                    reader.flush()
+                    onListen(to)
+                }
+            })
+            Chrome(reader, book, cutout.value, onClose, listen)
             NoticeStrip(reader, onOpenLink = { url ->
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
             })
@@ -248,7 +262,7 @@ fun percent(fraction: Double): String = "${(fraction * 100).roundToInt().coerceI
 
 /** The bars that come up when the middle of the page is touched. */
 @Composable
-private fun Chrome(reader: ReaderState, book: Book, cutout: Float, onClose: () -> Unit) {
+private fun Chrome(reader: ReaderState, book: Book, cutout: Float, onClose: () -> Unit, onListen: (() -> Unit)?) {
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = reader.chrome && reader.panel == Panel.None,
@@ -263,6 +277,9 @@ private fun Chrome(reader: ReaderState, book: Book, cutout: Float, onClose: () -
                         if (book.author.isNotEmpty()) {
                             Text(book.author, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
+                    if (onListen != null) {
+                        IconButton(onClick = onListen) { Icon(Icons.Headphones, contentDescription = "Listen from here") }
                     }
                     IconButton(onClick = { reader.showPanel(Panel.Contents) }) { Icon(Icons.Contents, contentDescription = "Contents") }
                     TextButton(onClick = { reader.showPanel(Panel.Settings) }) { Text("Aa", fontSize = 19.sp, fontWeight = FontWeight.SemiBold) }
@@ -331,6 +348,12 @@ private fun NoticeStrip(reader: ReaderState, onOpenLink: (String) -> Unit) {
                             val where = notice.progress.device.ifEmpty { "another device" }
                             Text("Read to ${percent(notice.progress.fraction)} on $where.", fontSize = 14.sp, modifier = Modifier.weight(1f))
                             TextButton(onClick = { reader.follow(notice.progress) }) { Text("Go there") }
+                            TextButton(onClick = { reader.notice = null }) { Text("Stay") }
+                        }
+                        is Notice.Listened -> {
+                            val where = notice.chapter.ifEmpty { percent(notice.fraction) }
+                            Text("You listened on, to $where.", fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { reader.follow(notice) }) { Text("Go there") }
                             TextButton(onClick = { reader.notice = null }) { Text("Stay") }
                         }
                         is Notice.Link -> {

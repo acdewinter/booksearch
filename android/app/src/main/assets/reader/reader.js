@@ -189,6 +189,82 @@
     return { page: page, pages: pages, inner: page / pages, seen: (page + 1) / pages };
   }
 
+  // ------------------------------------------------------------ text places
+  //
+  // A place counted in pages moves when the type gets larger. A place counted in letters does
+  // not, and it is what the book's audiobook is lined up with, so going from the text to the
+  // recording and back is done in letters.
+
+  /** The pieces of text of the chapter, in reading order. */
+  function textNodes() {
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    var out = [];
+    var node;
+    while ((node = walker.nextNode())) {
+      var parent = node.parentNode ? node.parentNode.nodeName.toLowerCase() : '';
+      if (parent !== 'script' && parent !== 'style') out.push(node);
+    }
+    return out;
+  }
+
+  var letters = function (text) { return text.replace(/\s+/g, ' ').length; };
+
+  /** How much of the chapter's text comes before the top of the page on screen, 0 to 1. -1 when it cannot be told. */
+  function textPosition() {
+    if (page === 0) return 0;
+    clearTimeout(anchorTimer);
+    rememberAnchor();
+    if (!anchor) return -1;
+    var nodes = textNodes();
+    var before = 0;
+    var total = 0;
+    for (var i = 0; i < nodes.length; i += 1) {
+      var text = nodes[i].nodeValue;
+      var count = letters(text);
+      total += count;
+      try {
+        if (nodes[i] === anchor.startContainer) before += letters(text.slice(0, anchor.startOffset));
+        else if (anchor.comparePoint(nodes[i], text.length) <= 0) before += count;
+      } catch (e) {
+        // a piece that cannot be compared is left out
+      }
+    }
+    return total ? clamp(before / total, 0, 1) : -1;
+  }
+
+  /** The page that holds the text so far into the chapter, 0 to 1. Only valid inside unmoved(). -1 when it cannot be told. */
+  function pageOfText(fraction) {
+    var nodes = textNodes();
+    var counts = [];
+    var total = 0;
+    var i;
+    for (i = 0; i < nodes.length; i += 1) {
+      counts.push(letters(nodes[i].nodeValue));
+      total += counts[i];
+    }
+    if (!total) return -1;
+    var target = clamp(Number(fraction) || 0, 0, 1) * total;
+    var seen = 0;
+    for (i = 0; i < nodes.length; i += 1) {
+      var text = nodes[i].nodeValue;
+      if (seen + counts[i] > target && /\S/.test(text)) {
+        var range = document.createRange();
+        range.setStart(nodes[i], clamp(Math.round(((target - seen) / counts[i]) * text.length), 0, text.length - 1));
+        range.collapse(true);
+        var found = pageOfRange(range);
+        if (found >= 0) return clamp(found, 0, pages - 1);
+      }
+      seen += counts[i];
+    }
+    return -1;
+  }
+
+  /** The same, falling back on counting pages. */
+  function pageForText(fraction) {
+    var found = pageOfText(fraction);
+    return found >= 0 ? found : Math.floor(clamp(Number(fraction) || 0, 0, 1) * pages + 0.0001);
+  }
+
   /** `moved` says the reader went somewhere, as opposed to the same text being laid out again. */
   function show(target, animate, moved) {
     page = clamp(target, 0, pages - 1);
@@ -239,6 +315,12 @@
   function goTo(inner) {
     stickToEnd = false;
     show(Math.floor(clamp(Number(inner) || 0, 0, 1) * pages + 0.0001), false, true);
+  }
+
+  /** Go to the page that holds the text so far into the chapter, 0 to 1. */
+  function goToText(fraction) {
+    stickToEnd = false;
+    show(unmoved(function () { return pageForText(fraction); }), false, true);
   }
 
   function goToAnchor(id) {
@@ -398,6 +480,7 @@
         return el ? pageOfElement(el) : 0;
       }
       if (start.kind === 'inner') return Math.floor(clamp(Number(start.value) || 0, 0, 1) * pages + 0.0001);
+      if (start.kind === 'text') return pageForText(start.value);
       return 0;
     });
     show(first, false);
@@ -444,6 +527,8 @@
     turn: turn,
     goTo: goTo,
     goToAnchor: goToAnchor,
+    goToText: goToText,
+    textPosition: textPosition,
     setChrome: function (on) { chrome = Boolean(on); },
     position: position,
   };

@@ -1243,6 +1243,8 @@ select.lib-input { max-width: 230px; padding-right: 4px; }
 .own-progress { display: grid; gap: 5px; margin-top: 8px; max-width: 340px; }
 .own-progress strong { color: var(--ink); font-weight: 650; }
 .own-text { margin: 0 0 14px; -webkit-line-clamp: 4; }
+.own-sync { margin-top: 8px; max-width: 46ch; }
+.attach-says + .field.is-check, .field.is-check + .field.is-check { margin-bottom: 12px; }
 .own-files {
   margin-bottom: 18px;
   background: var(--sheet);

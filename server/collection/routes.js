@@ -17,13 +17,19 @@ const FILE_TYPES = {
   mp3: 'audio/mpeg',
   m4b: 'audio/mp4',
   m4a: 'audio/mp4',
+  mp4: 'audio/mp4',
+  flac: 'audio/flac',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  wav: 'audio/wav',
   zip: 'application/zip',
 };
 const FOUND_MS = 30 * 60 * 1000;
 const MAX_FOUND = 400;
 
 // What a paired device may do. Everything else is for someone signed in on the web.
-const DEVICE_GET = new Set(['', 'file', 'cover', 'progress']);
+const DEVICE_GET = new Set(['', 'file', 'cover', 'progress', 'sync']);
 const DEVICE_POST = new Set(['progress']);
 
 /**
@@ -78,6 +84,20 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
     coverStamp: book.cover ? coverStamp(book.cover) : undefined,
   });
 
+  /** The titles already in the collection that a file most likely belongs to, such as the ebook of an audiobook. */
+  const ownTitles = (query) => guessBooks(query, collection.titles(), 4).map((b) => ({
+    bookId: b.id,
+    hardcoverId: b.hardcoverId,
+    title: b.title,
+    subtitle: b.subtitle,
+    authors: b.authors,
+    series: b.series,
+    year: b.year,
+    color: b.color,
+    coverStamp: b.cover,
+    has: b.has,
+  }));
+
   function capabilities(account) {
     const userId = hardcoverIdOf(account);
     const connected = Boolean(userId && hardcover.describe(userId));
@@ -94,7 +114,7 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
     const userId = hardcoverIdOf(account);
     const can = capabilities(account);
     const library = can.library && q ? guessBooks(q, hardcover.library(userId).books, 8) : [];
-    const out = { q, can, library: library.map((b) => choice(b, true)), catalog: [], catalogError: undefined };
+    const out = { q, can, mine: q ? ownTitles(q) : [], library: library.map((b) => choice(b, true)), catalog: [], catalogError: undefined };
     if (can.catalog && q) {
       try {
         const inLibrary = new Set(library.map((b) => b.id));
@@ -191,10 +211,13 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
   // -------------------------------------------------------------- changes
 
   const actions = {
-    attach(body, account) {
+    async attach(body, account) {
       const hardcoverId = Number.isInteger(body.hardcoverId) ? body.hardcoverId : null;
       let title = {};
-      if (hardcoverId) {
+      if (typeof body.book === 'string' && body.book) {
+        // A title that is in the collection already: the audiobook of an ebook, say.
+        title = { book: body.book };
+      } else if (hardcoverId) {
         const facts = hardcoverFacts(hardcoverId, account);
         if (!facts) throw new CollectionError('That book could not be found any more. Look it up again.', 404);
         title = { ...facts, hardcoverId };
@@ -204,8 +227,15 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
           authors: String(body.authors || '').split(/\s*[,;&]\s*|\s+and\s+/i).filter(Boolean),
         };
       }
-      const book = collection.attach(body.path, title);
+      // An archive with an audiobook inside is unpacked first, which can take a while.
+      const book = await collection.attachAny(body.path, title, {
+        parts: Array.isArray(body.parts) ? body.parts.filter((p) => typeof p === 'string') : undefined,
+        keepArchive: body.keepArchive === true,
+      });
       return { book: { id: book.id, title: book.title } };
+    },
+    'drop-archive': (body) => {
+      collection.dropArchive(body.file);
     },
     detach(body) {
       collection.detach(body.file);
@@ -253,7 +283,7 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
         } else if (name === 'owned') {
           sendJson(req, res, 200, { owned: collection.owned() });
         } else if (name === 'file') {
-          const file = collection.fileOnDisk(q.get('id') || '');
+          const file = collection.fileOnDisk(q.get('id') || '', Math.max(0, Number.parseInt(q.get('track') || '0', 10) || 0));
           if (!file) sendError(req, res, 404, 'That file is not in the collection, or it is gone from the download folder.');
           else sendFile(req, res, file);
         } else if (name === 'cover') {
@@ -262,12 +292,14 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
           cover(req, res, url, account).catch(fail);
         } else if (name === 'progress') {
           sendJson(req, res, 200, { progress: collection.getProgress(account, q.get('file') || ''), now: Date.now() });
+        } else if (name === 'sync') {
+          sendJson(req, res, 200, { sync: collection.sync(q.get('book') || '') });
         } else if (name === 'describe') {
           const info = collection.describeFile(q.get('path') || '');
           const userId = hardcoverIdOf(account);
           const library = userId ? hardcover.library(userId) : null;
           const guesses = library ? guessBooks(`${info.query} ${info.name}`, library.books, 4) : [];
-          sendJson(req, res, 200, { ...info, can: capabilities(account), guesses: guesses.map((b) => choice(b, true)) });
+          sendJson(req, res, 200, { ...info, can: capabilities(account), mine: ownTitles(`${info.query} ${info.name}`), guesses: guesses.map((b) => choice(b, true)) });
         } else if (name === 'lookup') {
           lookup(req, res, url, account).catch(fail);
         } else {
@@ -296,7 +328,8 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
       return true;
     }
     readJsonBody(req)
-      .then((body) => sendJson(req, res, 200, { ok: true, ...(action(body, account, session) || {}) }))
+      .then((body) => action(body, account, session))
+      .then((out) => sendJson(req, res, 200, { ok: true, ...(out || {}) }))
       .catch((err) => {
         if (err instanceof CollectionError) fail(err);
         else if (/request/.test(err.message || '')) sendError(req, res, 400, err.message);

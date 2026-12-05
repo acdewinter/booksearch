@@ -27,6 +27,8 @@ enum class Panel { None, Settings, Contents }
 sealed class Notice {
     /** The book was read further on another device. */
     data class Elsewhere(val progress: Progress) : Notice()
+    /** Its audiobook was listened to further than the text was read; `fraction` is where that is in the text. */
+    data class Listened(val fraction: Double, val chapter: String) : Notice()
     data class Link(val url: String) : Notice()
     data class Text(val text: String) : Notice()
 }
@@ -41,7 +43,11 @@ class ReaderState(
     val book: Book,
     val epub: EpubBook,
     private val scope: CoroutineScope,
+    /** Where to open the book (how far through it, 0 to 1) when coming from its audiobook; null for where it was left. */
+    private val startAt: Double? = null,
 ) {
+    private val fileId = book.file?.id ?: ""
+
     var settings by mutableStateOf(ReaderSettings.load(context))
         private set
     var spine by mutableIntStateOf(0)
@@ -65,6 +71,22 @@ class ReaderState(
         private set
 
     val chapterTitle: String get() = epub.chapterTitle(spine)
+
+    /**
+     * How far through the book the top of this page is, 0 to 1: the place the audiobook is taken
+     * up from. Counted in letters, not pages, since that is what the recording is lined up with.
+     */
+    fun place(done: (Double) -> Unit) {
+        val view = web
+        if (view == null || loading) {
+            done(epub.fractionAt(spine, inner))
+            return
+        }
+        view.evaluateJavascript("(function(){try{return Shelfmark.textPosition()}catch(e){return -1}})()") { answer ->
+            val within = answer?.toDoubleOrNull() ?: -1.0
+            done(epub.fractionAt(spine, if (within in 0.0..1.0) within else inner))
+        }
+    }
 
     private var web: WebView? = null
     private val bridge = PageBridge(::onEvent)
@@ -98,7 +120,15 @@ class ReaderState(
 
     /** Start at the place this phone (or, failing that, the server) remembers. */
     private fun openWhereLeft() {
-        val known = Library.progress[book.file.id]
+        if (startAt != null) {
+            // Come over from the audiobook: this is where the reader is now, so it is remembered as such.
+            val (index, within) = epub.locate(startAt)
+            movedByReader = true
+            load(index, JSONObject().put("kind", "text").put("value", within))
+            fraction = startAt
+            return
+        }
+        val known = Library.progress[fileId]
         when {
             known == null || known.fraction <= 0.0 -> load(0, JSONObject().put("kind", "start"))
             known.spine in epub.spine.indices -> load(known.spine, JSONObject().put("kind", "inner").put("value", known.inner))
@@ -110,9 +140,27 @@ class ReaderState(
         fraction = known?.fraction ?: 0.0
         // Was it read further somewhere else in the meantime?
         scope.launch {
-            val remote = Library.newerElsewhere(book.file.id) ?: return@launch
-            if (abs(remote.fraction - fraction) > 0.004) notice = Notice.Elsewhere(remote)
+            val remote = Library.newerElsewhere(fileId)
+            // The page that is open runs from its top to as far as was read.
+            val top = known?.takeIf { it.spine in epub.spine.indices }?.let { epub.fractionAt(it.spine, it.inner) } ?: fraction
+            val heard = heardFurther(maxOf(known?.updatedAt ?: 0L, remote?.updatedAt ?: 0L), top)
+            when {
+                heard != null -> notice = heard
+                remote != null && abs(remote.fraction - fraction) > 0.004 -> notice = Notice.Elsewhere(remote)
+            }
         }
+    }
+
+    /** Was the audiobook of this title listened to since the text was last read, and to somewhere else? */
+    private suspend fun heardFurther(readAt: Long, top: Double): Notice.Listened? {
+        val audio = book.audio ?: return null
+        val heard = listOfNotNull(Library.newerElsewhere(audio.id), Library.progress[audio.id]).maxByOrNull { it.updatedAt } ?: return null
+        if (heard.updatedAt <= readAt || heard.fraction <= 0.0) return null
+        val seconds = if (heard.position >= 0) heard.position else heard.fraction * audio.duration
+        val to = Library.syncMap(book)?.toText(seconds) ?: return null
+        // On the page that is open, or within a page or two of it, it is not worth asking.
+        if (to > top - 0.004 && to < fraction + 0.004) return null
+        return Notice.Listened(to, epub.chapterTitle(epub.locate(to).first))
     }
 
     // ----------------------------------------------------------------- loading
@@ -246,6 +294,18 @@ class ReaderState(
         if (progress.spine in epub.spine.indices) goTo(progress.spine, progress.inner) else seek(progress.fraction)
     }
 
+    /** Take up the place the audiobook was listened to. */
+    fun follow(heard: Notice.Listened) {
+        notice = null
+        val (index, within) = epub.locate(heard.fraction)
+        if (index == spine && !loading) {
+            js("Shelfmark.goToText($within)")
+        } else {
+            movedByReader = true
+            load(index, JSONObject().put("kind", "text").put("value", within))
+        }
+    }
+
     // ------------------------------------------------------------- appearance
 
     fun showChrome(on: Boolean) {
@@ -297,7 +357,7 @@ class ReaderState(
     // --------------------------------------------------------------- progress
 
     private fun remember() {
-        Library.setProgress(book.file.id, fraction, spine, inner, chapterTitle)
+        Library.setProgress(fileId, fraction, spine, inner, chapterTitle)
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(1500)

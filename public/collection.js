@@ -1,9 +1,10 @@
 // The Collection page: the books you have, each tied to files in the
-// download folder, how far each has been read in the reader app, and the
-// files that still have to be given a title.
+// download folder (an ebook, an audiobook, or both), how far each has been
+// read or listened to in the reader app, and the files that still have to be
+// given a title.
 
 import { $, askConfirm, formatBytes, getJson, h, icon, n, plural, postJson, setChildren, toast } from './dom.js';
-import { ago, coverEl, day, seriesLabel } from './library.js';
+import { ago, audioLength, coverEl, day, seriesLabel } from './library.js';
 import { hardcoverSignInUrl, session } from './session.js';
 
 const PREFS_KEY = 'shelfmark.collection';
@@ -28,7 +29,7 @@ const fold = (text) => String(text || '').normalize('NFD').replace(/\p{M}+/gu, '
 const sortTitle = (title) => fold(title).replace(/^(the|a|an)\s+/, '');
 const surname = (name) => fold(name).trim().split(/\s+/).pop() || '';
 
-const KIND = { ebook: 'Ebook', audio: 'Audio', archive: 'Archive', other: 'File' };
+const KIND = { ebook: 'Ebook', audio: 'Audio', audiobook: 'Audiobook', archive: 'Archive', other: 'File' };
 
 /** "epub" -> "EPUB" */
 const formatLabel = (format) => (format ? format.toUpperCase() : 'FILE');
@@ -52,7 +53,12 @@ function progressBar(progress) {
   }, bar);
 }
 
-const readable = (book) => book.files.some((f) => f.format === 'epub' && !f.missing);
+const readable = (book) => book.files.some((f) => (f.format === 'epub' || f.kind === 'audiobook') && !f.missing);
+
+/** "12 MP3 files · 9 h 2 min", or "M4B · 9 h 2 min" for an audiobook that is one file. */
+function audiobookFacts(files, format, duration) {
+  return [files > 1 ? `${n(files)} ${formatLabel(format)} files` : formatLabel(format), audioLength(duration)].filter(Boolean).join(' · ');
+}
 
 // ------------------------------------------------------------- the dialogs
 
@@ -66,6 +72,16 @@ function openAttach(file, { onDone }) {
   let info = null;
 
   const says = h('p', { class: 'attach-says' });
+  // What is asked about an audiobook before it is added: its other parts, and the archive it comes in.
+  const partsBox = h('input', { type: 'checkbox' });
+  partsBox.checked = true;
+  const partsText = h('span');
+  const partsField = h('div', { class: 'field is-check', hidden: true }, h('label', null, partsBox, partsText));
+  const archiveBox = h('input', { type: 'checkbox' });
+  archiveBox.checked = true;
+  const archiveField = h('div', { class: 'field is-check', hidden: true },
+    h('label', null, archiveBox, h('span', null, 'Delete the archive once it is unpacked')),
+    h('p', { class: 'field-hint' }, 'The audio files are unpacked into a folder next to it. Without the archive they take up the room only once.'));
   const input = h('input', {
     type: 'search', class: 'lib-input attach-input', placeholder: 'Title and author', 'aria-label': 'Look for the book',
     spellcheck: 'false', autocomplete: 'off', enterkeyhint: 'search',
@@ -91,6 +107,8 @@ function openAttach(file, { onDone }) {
   setChildren(body,
     h('p', { class: 'dl-name attach-file' }, file.name),
     says,
+    partsField,
+    archiveField,
     h('form', { class: 'attach-search', role: 'search', onsubmit: (e) => {
       e.preventDefault();
       clearTimeout(typing);
@@ -103,15 +121,40 @@ function openAttach(file, { onDone }) {
 
   async function attach(choice, button) {
     button.disabled = true;
+    const extra = {};
+    if (info?.audiobook?.parts && partsBox.checked) extra.parts = info.audiobook.parts.map((part) => part.path);
+    if (info?.unpack) {
+      extra.keepArchive = !archiveBox.checked;
+      says.textContent = 'Unpacking the archive. A large one takes a minute…';
+    }
     try {
-      const res = await postJson('/api/collection/attach', { path: file.path, ...choice });
+      const res = await postJson('/api/collection/attach', { path: file.path, ...choice, ...extra });
       dialog.close();
       toast(`Added to your collection: ${res.book.title}`, { done: true });
       onDone();
     } catch (err) {
       toast(err.message);
+      if (alive && info?.unpack) says.textContent = err.message;
       button.disabled = false;
     }
+  }
+
+  /** A title that is in the collection already: the file is added to it, beside what it has. */
+  function ownButton(book) {
+    const has = book.has.map((f) => (f === 'audiobook' ? 'an audiobook' : `the ${formatLabel(f)}`));
+    const facts = [book.authors.join(', '), book.series ? seriesLabel(book.series) : '', book.year].filter(Boolean).join(' · ');
+    const button = h('button', { type: 'button', class: 'choice', onclick: () => attach({ book: book.bookId }, button) },
+      coverEl(book, book.coverStamp ? `/api/collection/cover?book=${encodeURIComponent(book.bookId)}&v=${book.coverStamp}` : ''),
+      h('span', { class: 'choice-main' },
+        h('span', { class: 'choice-title' }, book.title),
+        h('span', { class: 'choice-facts' }, facts || 'Author unknown'),
+        h('span', { class: 'book-tags' },
+          h('span', { class: 'status is-have' }, 'In your collection'),
+          h('span', { class: 'status is-reading' }, `Has ${has.join(' and ')}`),
+        ),
+      ),
+    );
+    return button;
   }
 
   function choiceButton(book) {
@@ -135,9 +178,12 @@ function openAttach(file, { onDone }) {
   }
 
   function renderResults(found, { looking = false } = {}) {
-    const all = [...found.library, ...found.catalog];
-    if (all.length) {
-      setChildren(results, all.map(choiceButton));
+    // A title of the collection comes first, and is not listed a second time as a book on Hardcover.
+    const mine = found.mine || [];
+    const listed = new Set(mine.map((b) => b.hardcoverId).filter(Boolean));
+    const all = [...found.library, ...found.catalog].filter((b) => !listed.has(b.id));
+    if (all.length || mine.length) {
+      setChildren(results, mine.map(ownButton), all.map(choiceButton));
     } else if (looking) {
       setChildren(results, h('p', { class: 'dl-empty' }, 'Looking…'));
     } else if (!found.can.connected) {
@@ -169,7 +215,7 @@ function openAttach(file, { onDone }) {
     const q = input.value.trim();
     const mine = ++asked;
     if (!q) {
-      renderResults({ q: '', library: info?.guesses || [], catalog: [], can: info?.can || { hardcover: true, connected: true, catalog: true } });
+      renderResults({ q: '', mine: info?.mine || [], library: info?.guesses || [], catalog: [], can: info?.can || { hardcover: true, connected: true, catalog: true } });
       return;
     }
     try {
@@ -200,17 +246,30 @@ function openAttach(file, { onDone }) {
     if (!alive) return;
     info = described;
     const e = described.embedded;
-    if (e?.title) {
-      says.textContent = `The file says it is “${e.title}”${e.authors.length ? ` by ${e.authors.join(', ')}` : ''}.`;
+    const a = described.audiobook;
+    const length = a ? `An audiobook: ${audiobookFacts(a.files + (a.parts?.length || 0), described.format, a.parts ? 0 : a.duration)}. ` : '';
+    if (described.unpack) {
+      says.textContent = `This archive holds an audiobook: ${plural(described.unpack.files, 'audio file')}, ${formatBytes(described.unpack.bytes)}. Which book is it?`;
+      archiveField.hidden = false;
+      ownTitle.value = described.query;
+    } else if (e?.title) {
+      says.textContent = `${length}${described.folder ? 'Its files say' : 'The file says'} it is “${e.title}”${e.authors.length ? ` by ${e.authors.join(', ')}` : ''}.`;
       ownTitle.value = e.title;
       ownAuthors.value = e.authors.join(', ');
     } else {
       says.textContent = described.problem
-        || (described.format === 'epub' ? 'The file does not say what it is.' : `${KIND[described.kind]} file, ${formatBytes(described.size)}. Which book is it?`);
+        || (described.format === 'epub' ? 'The file does not say what it is.'
+          : a ? `${length}Which book is it?`
+            : `${KIND[described.kind]} file, ${formatBytes(described.size)}. Which book is it?`);
       ownTitle.value = described.query;
     }
+    if (a?.skipped) says.textContent += ` ${plural(a.skipped, 'file')} in the folder cannot be played and ${a.skipped === 1 ? 'is' : 'are'} left out.`;
+    if (a?.parts) {
+      partsField.hidden = false;
+      partsText.textContent = `Add the ${plural(a.parts.length, 'other part')} with it, as one audiobook`;
+    }
     input.value = described.query;
-    renderResults({ q: described.query, library: described.guesses, catalog: [], can: described.can }, { looking: described.can.connected && Boolean(described.query) });
+    renderResults({ q: described.query, mine: described.mine, library: described.guesses, catalog: [], can: described.can }, { looking: described.can.connected && Boolean(described.query) });
     if (described.can.connected && described.query) look();
     if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) input.select();
   }).catch((err) => {
@@ -229,9 +288,59 @@ function openBook(book, { onChange, onFind }) {
   const p = book.progress;
   const progressFile = p && book.files.find((f) => f.id === p.file);
 
+  // Where the place in the ebook and the place in the audiobook are taken from one another.
+  const ebook = book.files.find((f) => f.format === 'epub' && !f.missing);
+  const audiobook = book.files.find((f) => f.kind === 'audiobook' && !f.missing);
+  const step = h('p', { class: 'bookcard-facts own-sync', hidden: true });
+  if (ebook && audiobook) {
+    getJson(`/api/collection/sync?book=${encodeURIComponent(book.id)}`).then(({ sync }) => {
+      if (!sync) return;
+      step.hidden = false;
+      step.textContent = sync.quality === 'chapters'
+        ? `Reading and listening are kept in step chapter by chapter (${n(sync.matched)} of the recording’s ${plural(sync.chapters, 'chapter')} found in the book): the reader app carries your place from one to the other.`
+        : 'Reading and listening are kept in step only roughly: the chapters of the recording could not be found in the book, so the place is carried over by how far through you are.';
+    }).catch(() => {});
+  }
+
+  const dropArchive = (file) => {
+    const button = h('button', {
+      type: 'button', class: 'text-button',
+      onclick: async () => {
+        button.disabled = true;
+        try {
+          await postJson('/api/collection/drop-archive', { file: file.id });
+          dialog.close();
+          toast(`Deleted “${file.archive.name}”. The audiobook stays.`, { done: true });
+          onChange();
+        } catch (err) {
+          toast(err.message);
+          button.disabled = false;
+        }
+      },
+    }, 'Delete the archive');
+    return h('p', { class: 'dl-text' }, `The archive it was unpacked from is still in the folder (${formatBytes(file.archive.size)}). `, button);
+  };
+
+  const fileText = (file) => {
+    if (file.missing) {
+      return file.kind === 'audiobook' && file.tracks.some((x) => !x.missing)
+        ? `${plural(file.tracks.filter((x) => x.missing).length, 'file')} of this audiobook ${file.tracks.filter((x) => x.missing).length === 1 ? 'is' : 'are'} no longer in the download folder.`
+        : 'This file is no longer in the download folder.';
+    }
+    if (file.kind === 'audiobook') {
+      return [
+        'Audiobook', audiobookFacts(file.tracks.length, file.format, file.duration),
+        file.chapters.length ? plural(file.chapters.length, 'chapter') : '',
+        formatBytes(file.size), 'plays in the reader app',
+      ].filter(Boolean).join(' · ');
+    }
+    return `${formatLabel(file.format)} · ${formatBytes(file.size)}${file.format === 'epub' ? ' · opens in the reader app' : ''}`;
+  };
+
   const fileRow = (file) => {
+    const one = file.kind !== 'audiobook' || file.tracks.length === 1;
     const untie = h('button', {
-      type: 'button', class: 'button is-quiet', title: 'Take this file off this title. The file stays in the download folder.',
+      type: 'button', class: 'button is-quiet', title: `Take this ${file.kind === 'audiobook' ? 'audiobook' : 'file'} off this title. ${one ? 'The file stays' : 'Its files stay'} in the download folder.`,
       onclick: async () => {
         untie.disabled = true;
         try {
@@ -248,12 +357,13 @@ function openBook(book, { onChange, onFind }) {
     return h('li', { class: `dl${file.missing ? ' is-failed' : ''}` },
       h('div', { class: 'dl-main' },
         h('p', { class: 'dl-name' }, file.name),
-        h('p', { class: 'dl-text' }, file.missing
-          ? 'This file is no longer in the download folder.'
-          : `${formatLabel(file.format)} · ${formatBytes(file.size)}${file.format === 'epub' ? ' · opens in the reader app' : ''}`),
+        h('p', { class: 'dl-text' }, fileText(file)),
+        file.skipped ? h('p', { class: 'dl-text' }, `${plural(file.skipped, 'file')} in its folder cannot be played and ${file.skipped === 1 ? 'is' : 'are'} left out.`) : null,
+        file.archive ? dropArchive(file) : null,
       ),
       h('div', { class: 'dl-actions' },
-        file.missing ? null : h('a', { class: 'button is-quiet', href: `/api/collection/file?id=${encodeURIComponent(file.id)}`, download: file.name }, icon('download'), 'Save'),
+        // An audiobook of many files has no one file to save.
+        file.missing || !one ? null : h('a', { class: 'button is-quiet', href: `/api/collection/file?id=${encodeURIComponent(file.id)}`, download: file.kind === 'audiobook' ? file.tracks[0].name : file.name }, icon('download'), 'Save'),
         untie,
       ),
     );
@@ -294,9 +404,10 @@ function openBook(book, { onChange, onFind }) {
           h('p', { class: 'bookcard-facts' },
             h('strong', null, progressLabel(p)),
             p.locator?.chapter ? ` · ${p.locator.chapter}` : '',
-            ` · read ${ago(new Date(p.updatedAt).toISOString())}${p.device ? ` on ${p.device}` : ''}`,
-            progressFile && book.files.length > 1 ? ` (${formatLabel(progressFile.format)})` : ''),
+            ` · ${progressFile?.kind === 'audiobook' ? 'listened' : 'read'} ${ago(new Date(p.updatedAt).toISOString())}${p.device ? ` on ${p.device}` : ''}`,
+            progressFile && progressFile.kind !== 'audiobook' && book.files.length > 1 ? ` (${formatLabel(progressFile.format)})` : ''),
         ) : readable(book) ? h('p', { class: 'bookcard-facts' }, 'Not opened in the reader app yet.') : null,
+        step,
       ),
     ),
     book.description ? h('p', { class: 'bookcard-text own-text' }, book.description) : null,
@@ -391,7 +502,7 @@ export function openReaderApp() {
     );
 
   setChildren(body,
-    h('p', null, 'Shelfmark Reader is the Android app for the epubs in your collection. It keeps them on the phone for reading anywhere, and tells this page how far you are.'),
+    h('p', null, 'Shelfmark Reader is the Android app for the epubs and audiobooks in your collection. It keeps them on the phone for reading and listening anywhere, carries your place between the two, and tells this page how far you are.'),
     steps,
     apk,
     session.authRequired ? h('div', { class: 'form-actions' },
@@ -424,7 +535,7 @@ const compare = {
 };
 
 function bookItem(book) {
-  const formats = [...new Set(book.files.map((f) => f.format))];
+  const formats = [...new Set(book.files.map((f) => (f.kind === 'audiobook' ? 'audiobook' : f.format)))];
   const p = book.progress;
   return h('li', null, h('button', { type: 'button', class: 'book is-owned', 'data-id': book.id, title: `Show the files of “${book.title}”` },
     coverEl(book, book.cover ? coverSrc(book) : ''),
@@ -435,7 +546,7 @@ function bookItem(book) {
       book.series ? h('span', { class: 'book-series' }, seriesLabel(book.series)) : null,
     ),
     h('span', { class: 'book-tags' },
-      formats.map((f) => h('span', { class: `status${f === 'epub' ? ' is-read' : ''}` }, formatLabel(f))),
+      formats.map((f) => h('span', { class: `status${f === 'epub' || f === 'audiobook' ? ' is-read' : ''}` }, formatLabel(f))),
       p ? h('span', { class: 'book-stars' }, progressLabel(p)) : null,
       book.files.some((f) => f.missing) ? h('span', { class: 'status is-dnf' }, 'File missing') : null,
     ),
@@ -500,7 +611,8 @@ export function mountCollection(container, o = {}) {
       h('div', { class: 'dl-main' },
         h('p', { class: 'dl-name' }, file.name),
         h('p', { class: 'dl-text' }, [
-          KIND[file.kind] === 'File' ? formatLabel(file.format) : `${KIND[file.kind]} · ${formatLabel(file.format)}`,
+          file.folder ? `Audiobook · ${n(file.files)} ${formatLabel(file.format)} ${file.files === 1 ? 'file' : 'files'}`
+            : KIND[file.kind] === 'File' ? formatLabel(file.format) : `${KIND[file.kind]} · ${formatLabel(file.format)}`,
           formatBytes(file.size),
           `arrived ${ago(new Date(file.modifiedAt).toISOString())}`,
           folder ? `in ${folder}` : '',
@@ -523,7 +635,7 @@ export function mountCollection(container, o = {}) {
     const main = loose.filter((f) => f.kind !== 'other');
     const shown = showAllLoose ? loose : main;
     looseSection.hidden = loose.length === 0;
-    looseCount.textContent = plural(shown.length, 'file');
+    looseCount.textContent = shown.some((f) => f.folder) ? `${n(shown.length)} to sort` : plural(shown.length, 'file');
     setChildren(looseList, shown.slice(0, 200).map(looseRow));
     const hidden = loose.length - main.length;
     looseMore.hidden = hidden === 0;
@@ -539,7 +651,7 @@ export function mountCollection(container, o = {}) {
     const terms = fold(memory.filter.trim()).split(/\s+/).filter(Boolean);
     const matching = books.filter((book) => {
       if (!terms.length) return true;
-      const hay = fold(`${book.title} ${book.subtitle || ''} ${book.authors.join(' ')} ${book.series?.name || ''} ${book.files.map((f) => f.format).join(' ')}`);
+      const hay = fold(`${book.title} ${book.subtitle || ''} ${book.authors.join(' ')} ${book.series?.name || ''} ${book.files.map((f) => `${f.format} ${f.kind}`).join(' ')}`);
       return terms.every((t) => hay.includes(t));
     }).sort(compare[prefs.sort] || compare.added);
 
@@ -564,12 +676,12 @@ export function mountCollection(container, o = {}) {
         h('h1', null, 'Nothing in your collection yet'),
         h('p', null, loose.length
           ? 'The files above are in your download folder but do not belong to a title yet. Add one to start your collection.'
-          : 'Your collection is made of the files in your download folder, each tied to a title.'),
+          : 'Your collection is made of the files in your download folder, each tied to a title: an ebook, an audiobook, or both.'),
         h('ul', null,
           h('li', null, 'Pick a book in your Library and get a file for it: when the download finishes, it is added here under that title.'),
           h('li', null, 'Or get any file from Search: it then waits here to be given its title, with a lookup on Hardcover.'),
         ),
-        h('p', null, 'Epubs in your collection can be read on your phone with the ',
+        h('p', null, 'Epubs and audiobooks in your collection can be read and listened to on your phone with the ',
           h('button', { type: 'button', class: 'text-button', onclick: openReaderApp }, 'reader app'), '.'),
       ));
     }

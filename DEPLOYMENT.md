@@ -269,10 +269,10 @@ Skip all of this until a download fails with a message that mentions
   exist side by side, so allow about 1 GB of disk for the data folder.
 - **The reader app** talks to the same address you open Shelfmark at. Over
   the internet that should be an `https://` address; on the home network a
-  plain `http://192.168.x.x:3000` works too. It fetches whole books, so a
-  proxy in front must allow answers of a few hundred megabytes, and it needs
-  the `Authorization` header passed through (proxies do that unless told not
-  to).
+  plain `http://192.168.x.x:3000` works too. It fetches whole books and
+  plays audiobooks straight from the server, so a proxy in front must allow
+  answers of a few hundred megabytes, and it needs the `Authorization` and
+  `Range` headers passed through (proxies do that unless told not to).
 - **Backups**: `collection.json` in the data folder is the one file that is
   work to redo: it holds which file is which book and where everyone is in
   their books. The lists can be uploaded again. The file `irc-settings.json` in

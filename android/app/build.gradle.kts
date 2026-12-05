@@ -11,8 +11,8 @@ android {
         applicationId = "app.shelfmark.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
@@ -49,6 +49,11 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.activity:activity-compose:1.11.0")
+
+    // Playing audiobooks: the player itself, and the session that keeps it going with the
+    // screen off and puts its buttons on the lock screen, a headset and in the car.
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-session:1.11.1")
 
     // The tests run on this computer, without a phone: they bring the XML reader Android has built in.
     testImplementation("junit:junit:4.13.2")

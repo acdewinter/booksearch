@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { makeEpub } from '../dev/make-epub.js';
+import { makeMp3 } from '../dev/make-audio.js';
+import { makeEpub, plainPng } from '../dev/make-epub.js';
 import { Collection, CollectionError, guessBooks, kindOf, nameQuery } from '../server/collection/store.js';
 import { EpubError, readEpub } from '../server/epub.js';
 import { Zip, ZipError, makeZip } from '../server/zip.js';
@@ -181,25 +182,25 @@ test('a file can be added with its own details, and paths cannot leave the folde
   assert.deepEqual(collection.list('local').loose.map((f) => f.name), ['notes.pdf']);
 });
 
-test('a download asked for from a book is tied to it when it arrives', (t) => {
+test('a download asked for from a book is tied to it when it arrives', async (t) => {
   const { put, make } = setup(t);
   const collection = make();
   const command = '!Bsk Pratchett, Terry - Discworld 04 - Mort.epub';
   collection.expect(command, 104, 'hc:4242');
 
   const facts = (id, account) => (id === 104 && account === 'hc:4242' ? MORT : null);
-  assert.equal(collection.downloaded({ command: '!Bsk Something else.epub', file: 'Something else.epub' }, facts), null);
+  assert.equal(await collection.downloaded({ command: '!Bsk Something else.epub', file: 'Something else.epub' }, facts), null);
 
   put('Pratchett, Terry - Discworld 04 - Mort.epub', makeEpub({ title: 'Mort' }));
   let changes = 0;
   collection.onChange(() => { changes += 1; });
-  const book = make().downloaded({ command, file: 'x' }, facts);
+  const book = await make().downloaded({ command, file: 'x' }, facts);
   assert.equal(book, null, 'a collection that was not told to expect it leaves the file alone');
 
-  const tied = collection.downloaded({ command, file: 'Pratchett, Terry - Discworld 04 - Mort.epub' }, facts);
+  const tied = await collection.downloaded({ command, file: 'Pratchett, Terry - Discworld 04 - Mort.epub' }, facts);
   assert.equal(tied.title, 'Mort');
   assert.equal(changes, 1);
-  assert.equal(collection.downloaded({ command, file: 'Pratchett, Terry - Discworld 04 - Mort.epub' }, facts), null, 'only once');
+  assert.equal(await collection.downloaded({ command, file: 'Pratchett, Terry - Discworld 04 - Mort.epub' }, facts), null, 'only once');
   assert.equal(collection.list('hc:4242').books[0].hardcoverId, 104);
 });
 
@@ -261,4 +262,237 @@ test('a cover comes from Hardcover, or else from inside the epub', async (t) => 
   assert.equal(collection.list('local').books.find((b) => b.id === bare.id).cover, undefined);
   assert.equal(await collection.cover(bare.id), null);
   assert.equal(await collection.cover('b404'), null);
+});
+
+// ------------------------------------------------------------- audiobooks
+
+/** The files of a recording of the practice book: one per chapter, named as a ripper would. */
+function recording(put, folder, { chapters = 5, seconds = (i) => 300 + i * 20, album = 'Mort', cover = false } = {}) {
+  for (let i = 1; i <= chapters; i += 1) {
+    put(`${folder}/${String(i).padStart(2, '0')} - Chapter ${i}.mp3`, makeMp3({
+      seconds: seconds(i), title: `Chapter ${i}`, album, artist: 'Terry Pratchett', track: i, cover: cover && i === 1 ? plainPng('#335577') : undefined,
+    }));
+  }
+}
+
+test('a large archive is read, and entries are unpacked a piece at a time', async (t) => {
+  const { dataDir } = setup(t);
+  const big = Buffer.alloc(300000, 'abcdefg');
+  for (const zip64 of [false, true]) {
+    const file = path.join(dataDir, `a${zip64}.zip`);
+    fs.writeFileSync(file, makeZip([
+      { name: 'Book/01.mp3', data: big, store: true },
+      { name: 'Book/02.mp3', data: big },
+      { name: 'Book/empty.txt', data: '' },
+    ], { zip64 }));
+    const zip = Zip.open(file);
+    assert.deepEqual([...zip.entries.values()].map((e) => [e.name, e.size]), [['Book/01.mp3', 300000], ['Book/02.mp3', 300000], ['Book/empty.txt', 0]]);
+    for (const name of zip.entries.keys()) {
+      const out = path.join(dataDir, 'out.bin');
+      let told = 0;
+      await zip.extract(name, out, (n) => { told += n; });
+      assert.equal(fs.statSync(out).size, zip.entries.get(name).size);
+      assert.equal(told, zip.entries.get(name).size);
+      if (name !== 'Book/empty.txt') assert.ok(fs.readFileSync(out).equals(big));
+    }
+    zip.close();
+
+    // One wrong byte inside is noticed, and nothing is left behind.
+    const bytes = fs.readFileSync(file);
+    bytes[200] ^= 0xff;
+    fs.writeFileSync(file, bytes);
+    const damaged = Zip.open(file);
+    await assert.rejects(damaged.extract('Book/01.mp3', path.join(dataDir, 'bad.bin')), ZipError);
+    assert.equal(fs.existsSync(path.join(dataDir, 'bad.bin')), false);
+    damaged.close();
+  }
+});
+
+test('a folder of audio files is one audiobook, beside the ebook of its title', async (t) => {
+  const { put, make, downloadDir } = setup(t);
+  put('Mort.epub', makeEpub({ title: 'Mort', author: 'Pratchett, Terry', chapters: 5 }));
+  recording(put, 'Pratchett, Terry - Mort');
+  put('Pratchett, Terry - Mort/cover.png', plainPng('#883322'));
+  put('Pratchett, Terry - Mort/info.nfo', 'ripped by someone');
+  const collection = make();
+
+  // Listed once, as an audiobook; its cover and its note are not listed at all.
+  let list = collection.list('local');
+  assert.deepEqual(list.loose.map((f) => [f.path, f.kind, f.files]).sort(), [['Mort.epub', 'ebook', undefined], ['Pratchett, Terry - Mort', 'audiobook', 5]]);
+  const info = collection.describeFile('Pratchett, Terry - Mort');
+  assert.deepEqual(info.audiobook, { files: 5, duration: info.audiobook.duration, skipped: undefined });
+  assert.ok(Math.abs(info.audiobook.duration - (320 + 340 + 360 + 380 + 400)) < 1);
+  assert.deepEqual([info.kind, info.embedded.title, info.embedded.authors, info.query], ['audiobook', 'Mort', ['Terry Pratchett'], 'Mort Terry Pratchett']);
+
+  const book = collection.attach('Mort.epub', MORT);
+  assert.equal(collection.attach('Pratchett, Terry - Mort', { book: book.id }).id, book.id, 'added to the title that is there already');
+  list = collection.list('local');
+  assert.deepEqual(list.loose, []);
+  assert.equal(list.books.length, 1);
+  const [ebook, audio] = list.books[0].files;
+  assert.deepEqual([ebook.kind, audio.kind, audio.format, audio.folder, audio.name], ['ebook', 'audiobook', 'mp3', true, 'Pratchett, Terry - Mort']);
+  assert.deepEqual(audio.tracks.map((x) => [x.name, x.title, Math.round(x.duration)]), [1, 2, 3, 4, 5].map((i) => [`0${i} - Chapter ${i}.mp3`, `Chapter ${i}`, 300 + i * 20]));
+  assert.deepEqual(audio.chapters.map((c) => [c.title, Math.round(c.start)]), [['Chapter 1', 0], ['Chapter 2', 320], ['Chapter 3', 660], ['Chapter 4', 1020], ['Chapter 5', 1400]]);
+  assert.equal(Math.round(audio.duration), 1800);
+  assert.equal(collection.fileOnDisk(audio.id, 2).abs, path.join(downloadDir, 'Pratchett, Terry - Mort/03 - Chapter 3.mp3'));
+  assert.equal(collection.fileOnDisk(audio.id, 9), null);
+  assert.deepEqual(collection.owned(), { 104: { id: book.id, formats: ['epub', 'mp3'] } });
+
+  // The two are lined up by their chapters: the start of chapter 3 in the text is where it starts in the recording.
+  const sync = collection.sync(book.id);
+  assert.deepEqual([sync.ebook, sync.audio, sync.quality, sync.matched, sync.chapters], [ebook.id, audio.id, 'chapters', 5, 5]);
+  const third = sync.points.find((p) => Math.abs(p[1] - 660) < 0.5);
+  assert.ok(third && third[0] > 0.35 && third[0] < 0.45, JSON.stringify(sync.points));
+  assert.equal(collection.sync(book.id), sync, 'worked out once');
+  assert.equal(collection.sync('b404'), null);
+
+  // Where the listener is: the second of the whole recording.
+  const stored = collection.setProgress('hc:1', audio.id, { fraction: 0.5, updatedAt: Date.now() - 1000, locator: { position: 900.123, track: 2, chapter: 'Chapter 3', spine: 4 } });
+  assert.deepEqual(stored.locator, { spine: 4, chapter: 'Chapter 3', position: 900.12, track: 2 });
+  assert.equal(collection.list('hc:1').books[0].progress.file, audio.id);
+
+  // Kept after a restart. A file that turns up in the folder later joins the audiobook by itself.
+  const again = make();
+  assert.equal(again.list('local').books[0].files[1].tracks.length, 5);
+  put('Pratchett, Terry - Mort/06 - Epilogue.mp3', makeMp3({ seconds: 60, title: 'Epilogue', album: 'Mort' }));
+  again.scan({ force: true });
+  const grown = again.list('local');
+  assert.deepEqual(grown.loose, []);
+  assert.equal(grown.books[0].files[1].tracks.length, 6);
+  assert.notEqual(grown.books[0].files[1].version, audio.version, 'the reader app is told the audiobook changed');
+  assert.equal(again.sync(book.id).chapters, 6);
+
+  // A missing file shows; untying leaves the files where they are, loose again.
+  fs.rmSync(path.join(downloadDir, 'Pratchett, Terry - Mort/02 - Chapter 2.mp3'));
+  again.scan({ force: true });
+  assert.equal(again.list('local').books[0].files[1].tracks.length, 5, 'the folder is read again');
+  again.detach(audio.id);
+  assert.deepEqual(again.list('local').loose.map((f) => [f.path, f.files]), [['Pratchett, Terry - Mort', 5]]);
+  assert.equal(again.sync(book.id), null, 'nothing to line up without the audiobook');
+});
+
+test('an audiobook can be a title by itself, with the cover from its files', async (t) => {
+  const { put, make } = setup(t);
+  recording(put, 'A/Sourcery', { chapters: 2, album: 'Sourcery', cover: true });
+  recording(put, 'B/Unseen/CD 1', { chapters: 2, album: '' });
+  recording(put, 'B/Unseen/CD 2', { chapters: 2, album: '' });
+  put('B/Unseen/Folder.png', plainPng('#225544'));
+  put('single.m4b', fs.readFileSync(new URL('./fixtures/audio/chapters.m4b', import.meta.url)));
+  put('notes.wma', 'not something that can be played');
+  const collection = make();
+
+  assert.deepEqual(collection.list('local').loose.map((f) => [f.path, f.kind, f.files]).sort(), [
+    ['A/Sourcery', 'audiobook', 2], ['B/Unseen', 'audiobook', 4], ['notes.wma', 'audio', undefined], ['single.m4b', 'audio', undefined],
+  ], 'discs of one book are one audiobook');
+
+  // With nothing said, the files speak for themselves.
+  const own = collection.attach('A/Sourcery');
+  assert.deepEqual([own.title, own.authors, own.hardcoverId, own.files.length], ['Sourcery', ['Terry Pratchett'], null, 1]);
+  assert.equal((await collection.cover(own.id)).type, 'image/png', 'the picture inside the first file');
+
+  // No album inside: the folder's name is the title, and the picture beside the files the cover.
+  const discs = collection.attach('B/Unseen');
+  assert.equal(discs.title, 'Unseen');
+  const unseen = collection.list('local').books.find((b) => b.id === discs.id);
+  assert.deepEqual(unseen.files[0].tracks.map((x) => x.name), ['01 - Chapter 1.mp3', '02 - Chapter 2.mp3', '01 - Chapter 1.mp3', '02 - Chapter 2.mp3']);
+  assert.ok(unseen.cover);
+  assert.ok(fs.statSync((await collection.cover(discs.id)).file).size > 50);
+
+  // One file with its chapters inside.
+  const single = collection.attach('single.m4b');
+  assert.equal(single.title, 'The Practice Book');
+  const file = collection.list('local').books.find((b) => b.id === single.id).files[0];
+  assert.deepEqual([file.kind, file.tracks.length, file.chapters.map((c) => c.title)], ['audiobook', 1, ['Opening Credits', 'Chapter 1', 'Chapter 2: Ünïcode']]);
+  assert.equal(collection.sync(single.id), null, 'no ebook to keep in step with');
+
+  // What cannot be played is still a file of a title, as before.
+  const odd = collection.attach('notes.wma', { title: 'Notes', authors: [] });
+  assert.equal(collection.list('local').books.find((b) => b.id === odd.id).files[0].kind, 'audio');
+  assert.match(collection.describeFile('single.m4b').query, /Practice Book/);
+});
+
+test('loose parts become one audiobook, together or as they arrive', async (t) => {
+  const { put, make } = setup(t);
+  for (const i of [1, 2, 10]) put(`The Stopped Heart-Part${String(i).padStart(2, '0')}.mp3`, makeMp3({ seconds: 100 * i }));
+  put('The Stopped Heart-Cover.jpg', 'jpeg');
+  put('Something Else.mp3', makeMp3({ seconds: 50 }));
+  const collection = make();
+
+  const info = collection.describeFile('The Stopped Heart-Part02.mp3');
+  assert.deepEqual(info.audiobook.parts.map((p) => p.name), ['The Stopped Heart-Part01.mp3', 'The Stopped Heart-Part10.mp3']);
+  assert.equal(info.query, 'The Stopped Heart-Part02');
+
+  const book = collection.attach('The Stopped Heart-Part02.mp3', { title: 'The Stopped Heart', authors: ['Julie Myerson'] }, { parts: info.audiobook.parts.map((p) => p.path).concat('../outside.mp3', 'nope.mp3') });
+  let files = collection.list('local').books[0].files;
+  assert.equal(files.length, 1);
+  assert.deepEqual(files[0].tracks.map((x) => [x.name, Math.round(x.duration)]), [['The Stopped Heart-Part01.mp3', 100], ['The Stopped Heart-Part02.mp3', 200], ['The Stopped Heart-Part10.mp3', 1000]], 'in the order of their numbers');
+  assert.deepEqual(files[0].chapters.map((c) => c.title), ['The Stopped Heart-Part01', 'The Stopped Heart-Part02', 'The Stopped Heart-Part10']);
+  assert.deepEqual(collection.list('local').loose.map((f) => f.name).sort(), ['Something Else.mp3', 'The Stopped Heart-Cover.jpg']);
+
+  // A part that arrives later, asked for from the book's page, joins the same audiobook.
+  put('The Stopped Heart-Part03.mp3', makeMp3({ seconds: 300 }));
+  collection.expect('!Bot The Stopped Heart-Part03.mp3', 77, 'hc:1');
+  const hc = collection.attach('The Stopped Heart-Part02.mp3', { hardcoverId: 77, title: 'The Stopped Heart', authors: ['Julie Myerson'] });
+  assert.notEqual(hc.id, book.id);
+  const tied = await collection.downloaded({ command: '!Bot The Stopped Heart-Part03.mp3', file: 'The Stopped Heart-Part03.mp3' }, () => ({ title: 'The Stopped Heart', authors: ['Julie Myerson'] }));
+  assert.equal(tied.id, hc.id);
+  files = collection.list('local').books[0].files;
+  assert.equal(collection.list('local').books.length, 1, 'the title it was moved from is gone with its last file');
+  assert.deepEqual(files[0].tracks.map((x) => x.name), ['The Stopped Heart-Part01.mp3', 'The Stopped Heart-Part02.mp3', 'The Stopped Heart-Part03.mp3', 'The Stopped Heart-Part10.mp3']);
+});
+
+test('an archive with an audiobook inside is unpacked when it is added', async (t) => {
+  const { put, make, downloadDir } = setup(t);
+  const tracks = [1, 2, 3].map((i) => ({ name: `Mort (Unabridged)/0${i} - Chapter ${i}.mp3`, data: makeMp3({ seconds: 200, title: `Chapter ${i}`, album: 'Mort', artist: 'Terry Pratchett' }), store: i === 1 }));
+  const zipped = makeZip([
+    ...tracks,
+    { name: 'Mort (Unabridged)/cover.png', data: plainPng() },
+    { name: 'Mort (Unabridged)/readme.txt', data: 'not wanted' },
+    { name: '__MACOSX/Mort (Unabridged)/._01 - Chapter 1.mp3', data: 'junk' },
+    { name: 'Mort (Unabridged)/../../escape.mp3', data: makeMp3({ seconds: 5 }) },
+  ]);
+  put('Pratchett, Terry - Discworld 04 - Mort (audiobook).zip', zipped);
+  put('kept/Mort again (audiobook).zip', zipped);
+  put('books.zip', makeZip([{ name: 'a.epub', data: 'x' }]));
+  put('Mort.epub', makeEpub({ title: 'Mort', chapters: 3 }));
+  const collection = make();
+  const zipName = 'Pratchett, Terry - Discworld 04 - Mort (audiobook).zip';
+
+  const info = collection.describeFile(zipName);
+  assert.deepEqual([info.kind, info.unpack.files, info.query], ['audiobook', 4, 'Pratchett, Terry - Discworld 04 - Mort']);
+  assert.equal(collection.describeFile('books.zip').unpack, undefined, 'an archive of something else is left as it is');
+  assert.equal(collection.describeFile('books.zip').kind, 'archive');
+
+  const book = collection.attach('Mort.epub', MORT);
+  const tied = await collection.attachAny(zipName, { book: book.id });
+  assert.equal(tied.id, book.id);
+  const folder = 'Pratchett, Terry - Discworld 04 - Mort';
+  assert.deepEqual(fs.readdirSync(path.join(downloadDir, folder)).sort(), ['01 - Chapter 1.mp3', '02 - Chapter 2.mp3', '03 - Chapter 3.mp3', 'cover.png', 'escape.mp3'], 'only the sound and the pictures, and nothing outside the new folder');
+  assert.equal(fs.existsSync(path.join(downloadDir, '..', 'escape.mp3')), false);
+  assert.equal(fs.existsSync(path.join(downloadDir, zipName)), false, 'the archive is gone once it is unpacked');
+  assert.ok(fs.readFileSync(path.join(downloadDir, folder, '02 - Chapter 2.mp3')).equals(tracks[1].data));
+  let list = collection.list('local');
+  assert.deepEqual(list.books[0].files.map((f) => [f.kind, f.name, f.archive]), [['ebook', 'Mort.epub', undefined], ['audiobook', folder, undefined]]);
+  assert.equal(collection.sync(book.id).quality, 'chapters');
+
+  // Asked to keep the archive: it stays, belongs to the audiobook, and can be deleted from there.
+  const second = await collection.attachAny('kept/Mort again (audiobook).zip', {}, { keepArchive: true });
+  assert.equal(second.title, 'Mort', 'what the unpacked files say');
+  assert.notEqual(second.id, book.id, 'a title from Hardcover and one without are not the same title');
+  list = collection.list('local');
+  const audio = list.books.find((b) => b.id === second.id).files[0];
+  assert.deepEqual(audio.archive, { name: 'Mort again (audiobook).zip', size: zipped.length });
+  assert.deepEqual(list.loose.map((f) => f.name), ['books.zip'], 'the kept archive does not wait to be sorted');
+  collection.dropArchive(audio.id);
+  assert.equal(fs.existsSync(path.join(downloadDir, 'kept/Mort again (audiobook).zip')), false);
+  assert.equal(collection.list('local').books.find((b) => b.id === second.id).files[0].archive, undefined);
+  assert.throws(() => collection.dropArchive(audio.id), CollectionError);
+  assert.equal(fs.readdirSync(path.join(downloadDir, 'kept/Mort again')).length, 5);
+
+  // An archive that is not one, or holds no sound, says so and leaves nothing behind.
+  put('broken (audiobook).zip', zipped.subarray(0, zipped.length - 200));
+  await assert.rejects(collection.unpack('broken (audiobook).zip'), CollectionError);
+  await assert.rejects(collection.unpack('books.zip'), /no audio files/);
+  await assert.rejects(collection.unpack('gone.zip'), CollectionError);
+  assert.deepEqual(fs.readdirSync(downloadDir).filter((n) => n.startsWith('.')), []);
 });

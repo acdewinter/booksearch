@@ -7,12 +7,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
+import app.shelfmark.reader.audio.Playback
+import app.shelfmark.reader.audio.PlayerScreen
 import app.shelfmark.reader.data.Library
 import app.shelfmark.reader.reader.ReaderKeys
 import app.shelfmark.reader.reader.ReaderScreen
@@ -23,18 +28,22 @@ import app.shelfmark.reader.ui.ShelfmarkTheme
 import kotlinx.coroutines.launch
 
 /**
- * The whole app is this one activity. It shows one of three things: the
+ * The whole app is this one activity. It shows one of four things: the
  * screen that pairs the app with a Shelfmark server, the books of the
- * collection, or a book that is being read.
+ * collection, a book that is being read, or an audiobook that is being
+ * listened to.
  */
 class MainActivity : ComponentActivity() {
     /** A pairing link the app was opened with, until it has been dealt with. */
     private var pairRequest by mutableStateOf<PairRequest?>(null)
+    /** The player's notification was touched: show the audiobook that is playing. */
+    private var showPlayer by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Library.init(applicationContext)
+        Playback.init(applicationContext)
         if (savedInstanceState == null) readLink(intent)
 
         setContent {
@@ -48,9 +57,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 var openId by rememberSaveable { mutableStateOf<String?>(null) }
+                // The open title is being listened to instead of read.
+                var listening by rememberSaveable { mutableStateOf(false) }
+                // Going from the text to the audiobook or back: the place to take up in the other.
+                var startAt by remember { mutableStateOf<Double?>(null) }
                 var pairing by rememberSaveable { mutableStateOf(false) }
                 val request = pairRequest
-                val open = Library.books.firstOrNull { it.id == openId }?.takeIf { Library.isKept(it) }
+                val open = Library.books.firstOrNull { it.id == openId }
+                LaunchedEffect(showPlayer) {
+                    if (showPlayer) {
+                        showPlayer = false
+                        Playback.book?.let {
+                            openId = it.id
+                            listening = true
+                            startAt = null
+                        }
+                    }
+                }
                 when {
                     request != null || pairing || !Library.paired -> SetupScreen(
                         request = request,
@@ -63,8 +86,38 @@ class MainActivity : ComponentActivity() {
                             pairing = false
                         },
                     )
-                    open != null -> ReaderScreen(open, onClose = { openId = null })
-                    else -> LibraryScreen(onOpen = { openId = it.id })
+                    open != null && listening && open.audio != null -> key(open.id) {
+                        PlayerScreen(
+                            open, startAt,
+                            onClose = { openId = null },
+                            onRead = if (open.file == null) null else ({ fraction ->
+                                startAt = fraction
+                                listening = false
+                            }),
+                        )
+                    }
+                    open != null && !listening && Library.isKept(open) -> key(open.id) {
+                        ReaderScreen(
+                            open, startAt,
+                            onClose = { openId = null },
+                            onListen = if (open.audio == null) null else ({ seconds ->
+                                startAt = seconds
+                                listening = true
+                            }),
+                        )
+                    }
+                    else -> LibraryScreen(
+                        onRead = {
+                            startAt = null
+                            listening = false
+                            openId = it.id
+                        },
+                        onListen = {
+                            startAt = null
+                            listening = true
+                            openId = it.id
+                        },
+                    )
                 }
             }
         }
@@ -77,6 +130,10 @@ class MainActivity : ComponentActivity() {
 
     /** shelfmark://pair?server=https://books.example.com&code=ABCD-EFGH */
     private fun readLink(intent: Intent?) {
+        if (intent?.action == Playback.ACTION_OPEN_PLAYER) {
+            showPlayer = true
+            return
+        }
         val link = intent?.data ?: return
         if (link.scheme != "shelfmark" || link.host != "pair") return
         val server = link.getQueryParameter("server") ?: return
@@ -88,6 +145,12 @@ class MainActivity : ComponentActivity() {
         // Whatever was read is told to the server when the app is put away.
         Library.persist()
         Library.scope.launch { Library.pushProgress() }
+    }
+
+    override fun onDestroy() {
+        // Closed for good with nothing playing: the player is let go of too.
+        if (isFinishing) Playback.letGo()
+        super.onDestroy()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

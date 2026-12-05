@@ -490,11 +490,11 @@ server.requestTimeout = 30 * 60 * 1000;
 // and every open page hears that the collection changed.
 irc.on('event', (name, item) => {
   if (name !== 'download' || item.status !== 'done' || !item.file) return;
-  const book = collection.downloaded(item, (hardcoverId, account) => collectionRoutes.hardcoverFacts(hardcoverId, account));
-  if (book) {
+  collection.downloaded(item, (hardcoverId, account) => collectionRoutes.hardcoverFacts(hardcoverId, account)).then((book) => {
+    if (!book) return;
     console.log(`Added "${item.file}" to the collection as "${book.title}".`);
     irc.emit('event', 'collected', { book: book.id, title: book.title, file: item.file });
-  }
+  }).catch((err) => console.error(err));
 });
 collection.onChange(() => irc.emit('event', 'collection', { at: Date.now() }));
 

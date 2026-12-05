@@ -149,3 +149,169 @@ export function readEpub(file, { cover = false } = {}) {
     zip.close();
   }
 }
+
+// ------------------------------------------------- the book's own structure
+//
+// For keeping an audiobook in step with the text: the chapters in reading
+// order, how much text each holds, and where the table of contents points.
+// The reader app counts a place in the book the same way (the bytes of the
+// chapters before it, plus a share of the chapter it is in), so a place
+// worked out here means the same page there.
+
+const MAX_CHAPTER = 24 * 1024 * 1024;
+const MAX_TEXT = 200 * 1024 * 1024;
+
+/** How many letters of text a piece of a chapter's markup holds. */
+function textLength(html) {
+  return html.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<[^>]*>/g, ' ').replace(/&[#\w]+;/g, ' ').replace(/\s+/g, ' ').length;
+}
+
+/** The table of contents of an EPUB 2 book: the nested navPoints of its NCX file, in the order written. */
+function readNcx(xml, base) {
+  const out = [];
+  let depth = 0;
+  let title = '';
+  for (const m of xml.matchAll(/<(\/?)(?:[\w.-]+:)?(navPoint|text|content)\b([^>]*)>(?:([^<]*)<\/(?:[\w.-]+:)?text\s*>)?/gi)) {
+    const name = m[2].toLowerCase();
+    if (name === 'navpoint') {
+      depth += m[1] ? -1 : 1;
+      if (!m[1]) title = '';
+    } else if (name === 'text' && !m[1] && depth > 0) {
+      title = textOf(m[4] || '');
+    } else if (name === 'content' && !m[1] && depth > 0) {
+      const src = attributes(m[3]).src || '';
+      if (src) out.push({ title: title || 'Untitled', path: resolve(base, src), fragment: src.includes('#') ? src.slice(src.indexOf('#') + 1) : '', depth: depth - 1 });
+    }
+  }
+  return out;
+}
+
+/** The table of contents of an EPUB 3 book: the links inside its <nav epub:type="toc">. */
+function readNav(xml, base) {
+  const nav = [...xml.matchAll(/<(?:[\w.-]+:)?nav\b([^>]*)>([\s\S]*?)<\/(?:[\w.-]+:)?nav\s*>/gi)]
+    .find((m) => /(^|\s)toc(\s|$)/.test(attributes(m[1])['epub:type'] || 'toc'));
+  if (!nav) return [];
+  const out = [];
+  let depth = 0;
+  for (const m of nav[2].matchAll(/<(\/?)(?:[\w.-]+:)?(?:ol|ul)\b[^>]*>|<(?:[\w.-]+:)?a\b([^>]*)>([\s\S]*?)<\/(?:[\w.-]+:)?a\s*>/gi)) {
+    if (m[2] === undefined) {
+      depth += m[1] ? -1 : 1;
+    } else {
+      const href = attributes(m[2]).href || '';
+      const title = textOf(m[3] || '');
+      if (href && title) out.push({ title, path: resolve(base, href), fragment: href.includes('#') ? href.slice(href.indexOf('#') + 1) : '', depth: Math.max(0, depth - 1) });
+    }
+  }
+  return out;
+}
+
+/**
+ * The chapters of an epub and its table of contents.
+ *
+ * @param {string} file
+ * @returns {{
+ *   spine: Array<{path: string, size: number, chars: number, heading: string}>,
+ *   toc: Array<{title: string, spine: number, inner: number, depth: number}>,
+ *   total: number}}
+ *   `size` is in bytes, as the reader app counts; `inner` is how far into the chapter the entry points, 0 to 1.
+ *   Throws EpubError when the file is not an epub that can be read.
+ */
+export function readEpubStructure(file) {
+  let zip;
+  try {
+    zip = Zip.open(file);
+  } catch (err) {
+    throw new EpubError(err instanceof ZipError ? 'This file is not an epub that can be read.' : err.message);
+  }
+  try {
+    const containerName = zip.find('META-INF/container.xml');
+    if (!containerName) throw new EpubError('This file is not an epub: it has no table of contents.');
+    const rootfile = tags(zip.read(containerName, MAX_PACKAGE).toString('utf8'), 'rootfile').find((r) => r['full-path']);
+    const packageName = rootfile && zip.find(resolve('', rootfile['full-path']));
+    if (!packageName) throw new EpubError('This file is not an epub: its package file is missing.');
+    const opf = zip.read(packageName, MAX_PACKAGE).toString('utf8');
+    const base = path.posix.dirname(packageName) === '.' ? '' : path.posix.dirname(packageName);
+
+    const items = new Map();
+    for (const item of tags(opf, 'item')) if (item.href) items.set(item.id || '', { ...item, path: resolve(base, item.href) });
+
+    // The chapters, in reading order. Counted exactly as the reader app does, so both mean the same place.
+    const spine = [];
+    const texts = [];
+    let read = 0;
+    for (const ref of tags(opf, 'itemref')) {
+      const item = items.get(ref.idref || '');
+      const name = item && zip.find(item.path);
+      if (!name) continue;
+      const size = Math.max(1, zip.entries.get(name).size);
+      let html = '';
+      if (size <= MAX_CHAPTER && read + size <= MAX_TEXT) {
+        try {
+          html = zip.read(name, MAX_CHAPTER).toString('utf8');
+          read += size;
+        } catch {
+          // counted by its size alone
+        }
+      }
+      const body = html.replace(/^[\s\S]*?<body\b[^>]*>/i, '');
+      const heading = textOf(/<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]\s*>/i.exec(body)?.[1] || '') || textOf(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html)?.[1] || '');
+      spine.push({ path: name, size, chars: html ? Math.max(1, textLength(body)) : size, heading: heading.slice(0, 200) });
+      texts.push({ html, bodyAt: html.length - body.length });
+    }
+    if (!spine.length) throw new EpubError('This epub has no chapters to read.');
+    const indexOf = new Map();
+    spine.forEach((s, i) => {
+      if (!indexOf.has(s.path.toLowerCase())) indexOf.set(s.path.toLowerCase(), i);
+    });
+
+    let contents = [];
+    const navItem = [...items.values()].find((i) => /(^|\s)nav(\s|$)/.test(i.properties || ''));
+    const navName = navItem && zip.find(navItem.path);
+    if (navName) {
+      try {
+        contents = readNav(zip.read(navName, MAX_PACKAGE).toString('utf8'), path.posix.dirname(navName) === '.' ? '' : path.posix.dirname(navName));
+      } catch {
+        contents = [];
+      }
+    }
+    if (!contents.length) {
+      const ncxId = tags(opf, 'spine')[0]?.toc || '';
+      const ncxItem = items.get(ncxId) || [...items.values()].find((i) => i['media-type'] === 'application/x-dtbncx+xml');
+      const ncxName = ncxItem && zip.find(ncxItem.path);
+      if (ncxName) {
+        try {
+          contents = readNcx(zip.read(ncxName, MAX_PACKAGE).toString('utf8'), path.posix.dirname(ncxName) === '.' ? '' : path.posix.dirname(ncxName));
+        } catch {
+          contents = [];
+        }
+      }
+    }
+
+    const toc = [];
+    for (const entry of contents) {
+      const at = indexOf.get(entry.path.toLowerCase());
+      if (at === undefined) continue;
+      // An entry that points into the middle of a file: how much of the file's text comes before that spot.
+      let inner = 0;
+      const { html, bodyAt } = texts[at];
+      if (entry.fragment && html) {
+        let id = entry.fragment;
+        try {
+          id = decodeURIComponent(id);
+        } catch {
+          // as written
+        }
+        const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const found = new RegExp(`<[^>]*\\s(?:id|name)\\s*=\\s*["']${escaped}["']`, 'i').exec(html);
+        if (found && found.index > bodyAt) inner = Math.min(0.9999, textLength(html.slice(bodyAt, found.index)) / spine[at].chars);
+      }
+      toc.push({ title: entry.title.slice(0, 200), spine: at, inner, depth: entry.depth });
+    }
+    return { spine, toc, total: spine.reduce((sum, s) => sum + s.size, 0) };
+  } catch (err) {
+    if (err instanceof EpubError) throw err;
+    throw new EpubError(err instanceof ZipError ? err.message : 'This epub could not be read.');
+  } finally {
+    zip.close();
+  }
+}
