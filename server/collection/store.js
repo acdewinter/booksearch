@@ -39,7 +39,7 @@ const ARCHIVE = new Set(['zip', 'rar', '7z', 'tar', 'gz']);
 const IMAGE = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
 const IMAGE_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
 // A folder that is one disc or part of an audiobook belongs to the folder above it.
-const DISC = /^(cd|disc|disk|part|volume|vol)[ ._-]*\d+$/i;
+const DISC = /^(cd|disc|disk|part|volume|vol)[ ._-]*\d+([ ._-]*of[ ._-]*\d+)?$/i;
 const MAX_TRACKS = 2000;
 const MAX_PROBES = 6000;
 // What is left free on the disk after unpacking an archive.
@@ -79,6 +79,51 @@ function audiobookDir(relPath) {
   const dir = dirOf(relPath);
   const parent = dirOf(dir);
   return parent && DISC.test(dir.slice(parent.length + 1)) ? parent : dir;
+}
+
+/**
+ * Where the files of an archive go inside the folder it is unpacked into, so that the folder is
+ * one audiobook whichever way the archive was packed: the folders every audio file sits in are
+ * not repeated, discs each in a folder of their own ("CD 1", "Disc 2 of 9") stay that way, and
+ * any other folders inside are folded into the names of the files, which keeps their order.
+ * A picture from outside the audio's folder (a cover lying beside it) goes to the top.
+ *
+ * @param {string[]} wanted names in the archive
+ * @returns {Array<[string, string[]]>} each name with the parts of its new path
+ */
+function unpackLayout(wanted) {
+  // Every part of a name is made safe, so nothing can be written outside the new folder.
+  // Archives made on Windows may use its slash between folders.
+  const split = (name) => name.split(/[\\/]+/).map((part) => part.replace(/[\0-\x1f<>:"|?*]/g, '_').trim()).filter((part) => part && part !== '.' && part !== '..');
+  const all = wanted.map((name) => ({ name, parts: split(name), audio: kindOf(formatOf(name)) === 'audio' })).filter((f) => f.parts.length);
+  const audio = all.filter((f) => f.audio);
+
+  let shared = audio.length ? audio[0].parts.slice(0, -1) : [];
+  for (const f of audio) {
+    let same = 0;
+    while (same < shared.length && same < f.parts.length - 1 && f.parts[same] === shared[same]) same += 1;
+    shared = shared.slice(0, same);
+  }
+  for (const f of all) {
+    const within = f.parts.length > shared.length && shared.every((part, i) => f.parts[i] === part);
+    f.rest = within ? f.parts.slice(shared.length) : f.parts.slice(-1);
+  }
+
+  const inDisc = (rest) => rest.length === 1 || (rest.length === 2 && DISC.test(rest[0]));
+  const discs = audio.every((f) => inDisc(f.rest));
+  const used = new Set();
+  const out = [];
+  for (const f of all) {
+    const dirs = discs && inDisc(f.rest) ? f.rest.slice(0, -1) : [];
+    const base = dirs.length ? f.rest[f.rest.length - 1] : f.rest.join(' - ');
+    const ext = path.extname(base);
+    let name = base;
+    // Two files that would land on the same name both stay.
+    for (let i = 2; used.has([...dirs, name].join('/').toLowerCase()); i += 1) name = `${base.slice(0, base.length - ext.length)} (${i})${ext}`;
+    used.add([...dirs, name].join('/').toLowerCase());
+    out.push([f.name, [...dirs, name]]);
+  }
+  return out;
 }
 
 /** A name without the numbers that tell its parts apart: "Heart-Part01.mp3" and "Heart-Part02.mp3" come out alike. */
@@ -651,8 +696,8 @@ export class Collection {
       let audio = 0;
       let bytes = 0;
       for (const entry of zip.entries.values()) {
-        const base = entry.name.split('/').pop();
-        if (base.startsWith('.') || entry.name.startsWith('__MACOSX/')) continue;
+        const base = entry.name.split(/[\\/]/).pop();
+        if (base.startsWith('.') || /^__MACOSX[\\/]/.test(entry.name)) continue;
         const format = formatOf(base);
         const isAudio = kindOf(format) === 'audio';
         if (!isAudio && !IMAGE.has(format)) continue;
@@ -885,11 +930,6 @@ export class Collection {
       // the room cannot be told here: try, and fail if it runs out
     }
 
-    // When everything in the archive sits in one folder, that folder is not repeated inside the new one.
-    const tops = new Set(inside.wanted.map((name) => (name.includes('/') ? name.slice(0, name.indexOf('/')) : '')));
-    const top = tops.size === 1 ? [...tops][0] : '';
-    const strip = top ? top.length + 1 : 0;
-
     const parent = path.dirname(abs);
     const stem = path.basename(abs, path.extname(abs)).replace(/\s*\(audiobook\)\s*$/i, '').trim() || 'Audiobook';
     let target = path.join(parent, stem);
@@ -899,10 +939,7 @@ export class Collection {
     const zip = Zip.open(abs);
     try {
       fs.mkdirSync(work, { recursive: true });
-      for (const name of inside.wanted) {
-        // Every part of the name is made safe, so nothing can be written outside the new folder.
-        const parts = name.slice(strip).split('/').map((part) => part.replace(/[\0-\x1f<>:"|?*\\]/g, '_').trim()).filter((part) => part && part !== '.' && part !== '..');
-        if (!parts.length) continue;
+      for (const [name, parts] of unpackLayout(inside.wanted)) {
         const out = path.join(work, ...parts);
         if (!out.startsWith(work + path.sep)) continue;
         fs.mkdirSync(path.dirname(out), { recursive: true });

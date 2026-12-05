@@ -496,3 +496,36 @@ test('an archive with an audiobook inside is unpacked when it is added', async (
   await assert.rejects(collection.unpack('gone.zip'), CollectionError);
   assert.deepEqual(fs.readdirSync(downloadDir).filter((n) => n.startsWith('.')), []);
 });
+
+test('an archive is one audiobook however its folders are laid out', async (t) => {
+  const { put, make, downloadDir } = setup(t);
+  const mp3 = (n) => makeMp3({ seconds: 60, title: `Track ${n}`, album: 'Welcome to the Universe', artist: 'Neil deGrasse Tyson', track: n });
+  // The ways audiobooks come packed, each with what should lie in the unpacked folder.
+  const shapes = [
+    ['a cover beside the folder', { 'cover.png': plainPng(), 'Book/01.mp3': mp3(1), 'Book/02.mp3': mp3(2) }, ['01.mp3', '02.mp3'], true],
+    ['two folders deep', { 'Author/Book/01.mp3': mp3(1), 'Author/Book/02.mp3': mp3(2), 'Author/Book/folder.png': plainPng() }, ['01.mp3', '02.mp3'], true],
+    ['discs that say how many there are', { 'Book/Disc 1 of 2/01.mp3': mp3(1), 'Book/Disc 2 of 2/01.mp3': mp3(2) }, ['Disc 1 of 2/01.mp3', 'Disc 2 of 2/01.mp3'], false],
+    ['parts with names', { 'Book/Part One - Planets/01.mp3': mp3(1), 'Book/Part Two - Stars/01.mp3': mp3(2), 'Book/Part Two - Stars/02.mp3': mp3(3) },
+      ['Part One - Planets - 01.mp3', 'Part Two - Stars - 01.mp3', 'Part Two - Stars - 02.mp3'], false],
+    ['folders written the Windows way', { 'Book\\01.mp3': mp3(1), 'Book\\02.mp3': mp3(2) }, ['01.mp3', '02.mp3'], false],
+    ['two files that would get the same name', { 'a/b/01.mp3': mp3(1), 'a - b/01.mp3': mp3(2), 'a/b - 01.mp3': mp3(3) }, ['a - b - 01 (2).mp3', 'a - b - 01 (3).mp3', 'a - b - 01.mp3'], false],
+  ];
+  put('Universe.epub', makeEpub({ title: 'Welcome to the Universe', chapters: 3 }));
+  const collection = make();
+  const text = collection.attach('Universe.epub', { title: 'Welcome to the Universe', authors: ['Neil deGrasse Tyson'] });
+
+  for (const [what, files, expected, cover] of shapes) {
+    const zipName = `${what} (audiobook).zip`;
+    put(zipName, makeZip(Object.entries(files).map(([name, data]) => ({ name, data }))));
+    collection.scan({ force: true });
+    // Added to the title that has the ebook, as the page does it.
+    const book = await collection.attachAny(zipName, { book: text.id });
+    assert.equal(book.id, text.id, what);
+    const audio = book.files.find((f) => f.path === what).audio;
+    assert.deepEqual(audio.tracks.map((x) => x.path.slice(what.length + 1)).sort(), expected, what);
+    assert.equal(Boolean(audio.cover), cover, `${what}: the cover`);
+    assert.equal(fs.existsSync(path.join(downloadDir, zipName)), false, `${what}: the archive is gone once it is unpacked`);
+    collection.detach(book.files.find((f) => f.path === what).id);
+  }
+  assert.deepEqual(collection.list('local').books.map((b) => b.files.map((f) => f.format)), [['epub']]);
+});
