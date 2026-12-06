@@ -6,9 +6,13 @@ two kinds of things on disk:
 - **Its own data** (`DATA_DIR`): the search database, the list files you
   uploaded, your IRC settings, the download queue, and the collection (which
   file is which book, and how far each was read).
-- **Downloaded files** (`DOWNLOAD_DIR`): whatever arrives over IRC. This
-  folder is also what the Collection page and the reader app show, so it is
-  worth mounting somewhere that lasts.
+- **Downloaded files** (`DOWNLOAD_DIR`): whatever arrives over IRC, and the
+  books you upload yourself. This folder is also what the Collection page
+  and the reader app show, so it is worth mounting somewhere that lasts.
+
+One thing is optional and not part of Node: [calibre](https://calibre-ebook.com),
+which Shelfmark uses to make epubs out of PDFs and other ebooks. See
+[Converting to epub](#converting-to-epub-calibre).
 
 ## Where to run it
 
@@ -40,7 +44,9 @@ In the Proxmox web interface, **Create CT**:
 
 - Template: Debian 13 (Debian 12 and recent Ubuntu also work)
 - Unprivileged container: yes
-- Disk 4 GB, 1 core, 512 MB memory
+- Disk 4 GB, 1 core, 512 MB memory. With calibre, for converting PDFs and
+  other ebooks to epub (the install script adds it unless told not to):
+  8 GB of disk and 2 GB of memory
 - Network: an address on your LAN (DHCP or static)
 
 ### 2. Mount the download folder
@@ -92,6 +98,12 @@ the script only needs the files.
 The script installs Node.js 24, copies the app to `/opt/shelfmark`, creates
 the `shelfmark` user, writes `/etc/shelfmark.env` and starts the service. It
 warns you at the end if the app cannot write to `/downloads`.
+
+It also installs calibre from Debian's own packages, so that uploaded PDFs
+and other ebooks can be made into epubs. That is about 1 GB with everything
+it needs, and it is skipped when the disk has less than 2.5 GB free. To
+leave it out, run the script with `CALIBRE=no` in front; to add it later,
+run the script again without that. Shelfmark works either way.
 
 ### 5. Set a password
 
@@ -182,7 +194,7 @@ git push -u origin main
 | `HARDCOVER_CLIENT_ID`, `HARDCOVER_CLIENT_SECRET` | from your app on Hardcover | Sign in with Hardcover and see your library. Register `https://books.your-domain.example/oauth/callback` as the app's redirect URI. See *Signing in* in the README. |
 | `HARDCOVER_ALLOWED_USERS` | leave empty | Hardcover usernames that may sign in. Empty: only the first account that signs in. |
 | `APP_URL`       | leave empty     | Your domain, with `https://`. Only if signing in sends you back to the wrong address. |
-| `MAX_UPLOAD_MB` | leave empty     | Upload limit for one list file, 512 MB by default. |
+| `MAX_UPLOAD_MB` | leave empty     | Upload limit for one file (a list, or a book for the collection), 512 MB by default. |
 
 **Health check**: the Dockerfile contains one (`/healthz`, port `3000`).
 
@@ -194,6 +206,55 @@ Every redeploy restarts the app: the IRC connection is made again by itself,
 and an interrupted transfer continues when you ask for the file again.
 
 ---
+
+## Converting to epub (calibre)
+
+The Collection page can make an epub out of a PDF, a Kindle file or a
+document, when you upload one or for a file that is in the folder already.
+That work is done by calibre's `ebook-convert` program, which has to be on
+the machine (or in the container) Shelfmark runs in. Shelfmark looks for it
+when it starts and says in its log what it found:
+
+```
+Calibre 8.5.0 is installed: PDFs and other ebooks can be made into epubs.
+```
+
+Without it uploads still work; files are just kept as they are, and the
+Upload dialog says so.
+
+- **Proxmox LXC**: the install script adds it (see step 4). By hand it is
+  `apt-get install --no-install-recommends calibre`. No restart is needed:
+  Shelfmark looks again within a minute.
+- **Coolify / Docker**: the image built from `Dockerfile` is Alpine, which
+  has no calibre. `Dockerfile.calibre` builds the same app on Debian with
+  calibre in it (about 1 GB larger). In Coolify, set **Dockerfile Location**
+  to `/Dockerfile.calibre`; with docker compose, set
+  `DOCKERFILE=Dockerfile.calibre` in `.env` and build again. The volumes and
+  settings are the same for both.
+- **Somewhere else**: install calibre the way its site describes. If
+  `ebook-convert` is not on the `PATH` or in `/opt/calibre`, point
+  `EBOOK_CONVERT` at it.
+
+Good to know:
+
+- Converting takes a while and a good deal of memory: around a minute for a
+  novel, several for a long PDF with pictures. Files are converted one at a
+  time, at low priority, so downloads carry on meanwhile; one that takes
+  more than 20 minutes is stopped. The service is set up so that, if the
+  container runs out of memory, it is the conversion that is stopped and
+  not Shelfmark; the page then says so. How much memory calibre wants for
+  a large PDF was not measured here: 2 GB for the container is a safe start.
+- Debian 12 ships calibre 6 and Debian 13 calibre 8. Calibre's own
+  installer (see calibre-ebook.com) gives the newest, in `/opt/calibre`,
+  where Shelfmark also looks.
+- Scanned PDFs (pictures of pages) and files with DRM cannot be converted.
+  The file is kept and the page gives the reason.
+
+Not tested here: all of this was built and tested with a stand-in for
+calibre (`dev/fake-ebook-convert.js`). Calibre itself was not run, neither
+the Debian package nor `Dockerfile.calibre`, and the install script's new
+step was not run on a Debian system. If a conversion fails in a way the page
+does not explain, `journalctl -u shelfmark -n 50` has what calibre said.
 
 ## Connecting to IRC
 
@@ -260,7 +321,9 @@ Skip all of this until a download fails with a message that mentions
 - **A proxy in front of the app** must not buffer or cut off long-lived
   responses, or the Downloads page stops updating by itself (it catches up on
   reload). Coolify's proxy is fine as it is. Cloudflare's free plan also
-  rejects uploads over 100 MB; the current list is well under that.
+  rejects uploads over 100 MB; the current list is well under that, and so
+  are most ebooks. Other proxies have limits of their own that a book can
+  reach: nginx takes 1 MB unless `client_max_body_size` says otherwise.
 - **Resources**: memory and disk grow with the lists. Measured with the
   audiobook list (320,000 files) and a 1.7-million-file ebook list loaded
   together: about 95 MB of memory while running and 330 MB at the peak of
@@ -294,6 +357,9 @@ Skip all of this until a download fails with a message that mentions
 | "Could not join #channel …" | The message says why (key, invite-only, registered nicknames only). Fix it in **Settings** and press **Try joining again**. |
 | The server's certificate "could not be verified" | Only for a server you trust: turn off **Check the server's security certificate** under More options. |
 | Upload of the list fails with "larger than the … MB limit" | Raise `MAX_UPLOAD_MB`. |
+| Uploading a book fails with "failed (413)" | The proxy in front of the app refuses a file that size. Raise its limit (nginx: `client_max_body_size`). |
+| There is no **Convert to epub**, and the Upload dialog says the server cannot convert | Calibre is not installed where Shelfmark runs, or it is somewhere Shelfmark does not look. See [Converting to epub](#converting-to-epub-calibre). |
+| "Converting was stopped part way. The server may have run out of memory." | Give the container more memory (2 GB), then press **Try again**. |
 | Hardcover shows an error instead of asking to approve | The redirect URI registered for the app on Hardcover is not exactly the one the app sends. The app prints the one it expects when it starts; set `APP_URL` if that is not your public address. |
 | "Signing in with Hardcover did not work" | The client id or secret is wrong, or the redirect URI differs. The app's log has the reason Hardcover gave. |
 | "That Hardcover account is not allowed to use this app" | Someone else's account owns the app, or yours is not in `HARDCOVER_ALLOWED_USERS`. To start over, delete `auth.json` in the data folder and restart. |
@@ -307,3 +373,5 @@ docker compose up -d --build
 
 Then open `http://that-machine:3000`. Downloads go to `./downloads` next to
 `docker-compose.yml`; set `DOWNLOAD_PATH` in `.env` to use another folder.
+For the image with calibre in it, set `DOCKERFILE=Dockerfile.calibre` there
+too (see [Converting to epub](#converting-to-epub-calibre)).

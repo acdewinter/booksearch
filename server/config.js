@@ -67,6 +67,9 @@ export const config = {
 
   // Where files received over DCC end up.
   downloadDir: path.resolve(process.env.DOWNLOAD_DIR || path.join(dataDir, 'downloads')),
+  // Calibre's `ebook-convert`, for making epubs out of other ebooks. Empty =
+  // looked for on the PATH and where calibre usually installs it.
+  ebookConvert: (process.env.EBOOK_CONVERT || '').trim(),
   // Only needed for senders behind a firewall: ports this app may accept
   // connections on, and this machine's public address.
   dccPorts: portRange(process.env.DCC_PORTS),

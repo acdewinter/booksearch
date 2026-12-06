@@ -1567,6 +1567,12 @@ onIrc((kind, payload) => {
     toast(`Added to your collection: ${payload.title}`, { done: true });
     return;
   }
+  if (kind === 'converted') {
+    if (payload.error) toast(`No epub was made of “${payload.name}”: ${payload.error}`);
+    else if (payload.book) toast(`The epub of “${payload.name}” is ready and was added to ${payload.book.title}.`, { done: true });
+    else toast(`“${payload.epub.name}” is ready. Add it to your collection under “Not sorted yet”.`, { done: true });
+    return;
+  }
   if (kind === 'collection') {
     found.clear(); // what each book's panel says about having it
     staleLibrary();

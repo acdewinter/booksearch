@@ -11,6 +11,9 @@
 #   DOWNLOAD_DIR=/downloads   where received files are saved (your bind mount)
 #   RUN_UID=1000 RUN_GID=1000 give the service user these ids, to match the
 #                             owner of the files on a bind-mounted folder
+# Optional, on any run:
+#   CALIBRE=no                do not install calibre (it converts PDFs and
+#                             other ebooks to epub, and takes about 1 GB)
 set -euo pipefail
 
 APP_DIR=/opt/shelfmark
@@ -43,6 +46,29 @@ if [ "$(node_major)" -lt 24 ]; then
   [ "$(node_major)" -ge 24 ] || die "Node.js 24 could not be installed."
 fi
 say "Node.js $(node --version)"
+
+# --- calibre, for making epubs out of PDFs and other ebooks (optional) -------
+has_calibre() { command -v ebook-convert >/dev/null || [ -x /opt/calibre/ebook-convert ]; }
+CALIBRE_NOTE=""
+if has_calibre; then
+  say "calibre is installed"
+elif [ "${CALIBRE:-yes}" = "no" ]; then
+  CALIBRE_NOTE="calibre was left out (CALIBRE=no), so files cannot be converted to epub."
+else
+  FREE_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
+  if [ "${FREE_MB:-0}" -lt 2500 ]; then
+    CALIBRE_NOTE="calibre was not installed: it needs about 1 GB and this disk has ${FREE_MB:-?} MB free. Files cannot be converted to epub until it is there."
+  else
+    say "Installing calibre, for converting PDFs and other ebooks to epub (about 1 GB; leave it out with CALIBRE=no)"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq || true
+    if apt-get install -y -qq --no-install-recommends calibre >/tmp/shelfmark-calibre.log 2>&1 && has_calibre; then
+      say "$(ebook-convert --version 2>/dev/null | head -n 1)"
+    else
+      CALIBRE_NOTE="calibre could not be installed (see /tmp/shelfmark-calibre.log), so files cannot be converted to epub. Everything else works."
+    fi
+  fi
+fi
 
 # --- the user the app runs as ------------------------------------------------
 if ! id "$RUN_USER" >/dev/null 2>&1; then
@@ -122,6 +148,12 @@ elif [ -n "$SAVED_DIR" ]; then
   echo
   echo "Note: $SAVED_DIR does not exist yet. Mount your storage there (see DEPLOYMENT.md),"
   echo "or the app will try to create it on this container's own disk."
+fi
+
+if [ -n "$CALIBRE_NOTE" ]; then
+  echo
+  echo "Note: $CALIBRE_NOTE"
+  echo "See 'Converting to epub' in DEPLOYMENT.md."
 fi
 
 ADDRESS="$(hostname -I 2>/dev/null | awk '{print $1}')"

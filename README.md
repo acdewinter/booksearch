@@ -25,7 +25,8 @@ Connected to your [Hardcover](https://hardcover.app) account, it also shows
 your library, and picking a book there looks for it in the lists.
 
 What you download becomes your **collection**: each file tied to its title,
-with the cover and details from Hardcover. The epubs in it can be read on an
+with the cover and details from Hardcover. Books you have already can be
+uploaded into it, and a PDF or Kindle file made into an epub on the way. The epubs in it can be read on an
 Android phone with **Shelfmark Reader**, the companion app in `android/`,
 which keeps the books on the phone and reports back how far you are.
 
@@ -89,7 +90,8 @@ ways.
   the search that opens. When the download finishes, the file is added to the
   collection under that book by itself. (The panel above the results says so,
   and says "Have it" once you do.)
-- **From the file.** Anything else in the download folder waits under **Not
+- **From the file.** Anything else in the download folder, including what
+  you [upload yourself](#uploading-your-own-books), waits under **Not
   sorted yet**. Press **Add to collection** and say which book it is: an epub
   tells its own title and author, which is looked up for you; for other files
   the file name is used. Pick the book from the results, or change the words
@@ -128,6 +130,46 @@ Good to know:
   page, which also gets an **In my collection** tab.
 - The download folder and the collection are shared by everyone who can sign
   in. How far a book was read is kept per person.
+
+### Uploading your own books
+
+**Upload** on the Collection page takes books from the computer or phone the
+page is open on and puts them in the download folder, next to what came over
+IRC. Choose them, or drop them anywhere on the page; several at once is fine.
+
+- **An epub** is uploaded as it is. With one book, the app goes straight on
+  to asking which book it is; with several, they wait under **Not sorted
+  yet**.
+- **Anything else** (a PDF, a Kindle file such as MOBI or AZW3, a Word or
+  OpenDocument file, RTF, TXT, FB2) has **Convert to epub** ticked beside
+  it. It is then uploaded and made into an epub on the server, which reads
+  better on a phone than a PDF and is what the reader app opens. The epub
+  shows up under **Not sorted yet** when it is ready, which takes from under
+  a minute to several for a long book with pictures. Files are converted one
+  at a time, and the page says when each is done.
+- Once its epub is made, the file you uploaded is deleted from the server,
+  unless you tick **Keep the original files on the server too**. Your own
+  copy is never touched. If no epub could be made, the file stays and the
+  page says why.
+- **Convert to epub** is also on any file that is in the folder already: on
+  a PDF or Kindle file under **Not sorted yet**, and on a title that has no
+  epub. That file stays; the epub is written beside it, and joins the title
+  the file belongs to.
+- Only ebooks are taken, up to `MAX_UPLOAD_MB` each (512 MB unless you change
+  it). A file sent a second time is not doubled.
+
+Converting is done by [calibre](https://calibre-ebook.com), which has to be
+installed on the machine Shelfmark runs on; DEPLOYMENT.md says how. Without
+it everything else works, uploads included, and the Upload dialog says that
+files are kept as they are.
+
+What to expect from a converted PDF: a PDF is lines placed on pages, not
+paragraphs and chapters, and calibre has to guess those back. A novel made
+from text usually comes out well. A book in columns, or one full of tables,
+formulas or footnotes, comes out readable but untidy. A scan (pictures of
+pages, with no text in them) cannot be converted at all, and the app says so
+instead of making an epub of pictures. Files protected with DRM, as bought
+Kindle books are, cannot be converted either.
 
 ### Reading on your phone
 
@@ -260,6 +302,14 @@ Then set up the connection with server `127.0.0.1`, port `6667`, secure
 connection off, any nickname, channel `#books`, and under More options tick
 **Allow senders on a private network**.
 
+To try uploading and converting, install calibre (on a Mac it is found in
+`/Applications` by itself), or use the stand-in that writes a practice epub
+whatever it is given:
+
+```
+EBOOK_CONVERT=dev/fake-ebook-convert.js npm start
+```
+
 There is a practice Hardcover too, with a small library whose books are
 partly in `test/fixtures/sample-list.txt`. Signing in approves by itself:
 
@@ -367,7 +417,8 @@ All optional, set as environment variables (or in a `.env` file locally, see
 | `HARDCOVER_CLIENT_ID`, `HARDCOVER_CLIENT_SECRET` | empty | From your app on Hardcover. With both set, people sign in with Hardcover and get the Library page. See [Signing in](#signing-in). |
 | `HARDCOVER_ALLOWED_USERS` | empty | Hardcover usernames that may sign in, comma separated. Empty: only the first account that signs in. |
 | `APP_URL`       | empty    | The address people open the app at, such as `https://books.example.com`. Only needed if the redirect to Hardcover comes out with the wrong address behind your proxy. |
-| `MAX_UPLOAD_MB` | `512`    | Largest single list file that can be uploaded. |
+| `MAX_UPLOAD_MB` | `512`    | Largest single file that can be uploaded: a list, or a book for the collection. |
+| `EBOOK_CONVERT` | empty    | Where calibre's `ebook-convert` program is, for making epubs out of other ebooks. Empty: it is looked for on the `PATH`, in `/opt/calibre` and in `/Applications/calibre.app`. |
 | `DOWNLOAD_DIR`  | `downloads` inside `DATA_DIR` (`/downloads` in Docker) | Where files received over IRC are saved. |
 | `DCC_PORTS`     | empty    | Ports the app may accept connections on, such as `50000-50010`. Only needed for senders behind a firewall; see DEPLOYMENT.md. |
 | `DCC_PUBLIC_IP` | empty    | Your public IP address, for the same case, if the app cannot work it out. |
@@ -395,6 +446,10 @@ in the data folder.
   its part of the web API, including what the reader app uses. `server/epub.js`
   reads an epub's own title, author, cover and chapters, with `server/zip.js`
   to open it (and to unpack an audiobook that came as an archive).
+- `server/convert.js` runs calibre's `ebook-convert` to make an epub out of
+  another ebook, as a process of its own that is stopped if it takes too
+  long. The store decides what is converted and where the epub goes; uploads
+  come in through `routes.js`.
 - `server/audio.js` reads what an audio file says about itself: how long it
   is, its title, chapters and cover, for MP3, M4B/M4A, FLAC, Ogg and WAV.
   `server/sync.js` pairs the chapters of an audiobook with those of the epub
@@ -415,7 +470,8 @@ in the data folder.
   (the download queue), `sessions.json` and `auth.json` (who is signed in, and
   who owns the app), `hardcover/` (tokens, one synced library per account,
   and the covers), `collection.json` and `collection-covers/` (the collection
-  and reading progress), and `devices.json` (the paired phones).
+  and reading progress), `devices.json` (the paired phones), and `calibre/`
+  (calibre's own settings) with `convert-tmp/` (emptied after each conversion).
 - `android/` is the reader app. `data/Api.kt` talks to the server and
   `data/Library.kt` keeps what the phone knows; `epub/EpubBook.kt` opens a
   book; `reader/` shows it (the web view that serves the book out of the epub,
@@ -433,7 +489,8 @@ npm test
 
 The IRC tests run against the practice server in `dev/fake-irc.js` and the
 Hardcover tests against the one in `dev/fake-hardcover.js`, so they need no
-network. The reader app has tests of its own (opening epubs, tidy and
+network. Converting is tested with `dev/fake-ebook-convert.js` in calibre's
+place, so the tests say nothing about what calibre itself makes of a book. The reader app has tests of its own (opening epubs, tidy and
 awkward ones, and places in audiobooks), which `android/build-apk.sh` runs
 before it builds.
 

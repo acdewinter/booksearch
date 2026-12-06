@@ -377,7 +377,11 @@ button.crumb:hover { color: var(--spruce); text-decoration: underline; text-unde
   margin-top: 4px;
   overflow-wrap: anywhere;
 }
+.place-row { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px 16px; }
+.place-row h1 { flex: 1 1 auto; min-width: 0; }
 .place-meta { margin-top: 8px; color: var(--muted); font-size: 14px; }
+/* Books being dragged over the Collection page, which takes them as an upload. */
+.main.is-over { outline: 2px dashed var(--spruce); outline-offset: 10px; border-radius: var(--radius); }
 .text-button {
   background: none;
   border: 0;
@@ -714,6 +718,10 @@ p.list-row-name { margin: 0; color: var(--ink); }
 .picks { list-style: none; margin: 0; padding: 0; width: 100%; display: grid; gap: 14px; }
 .pick { display: grid; gap: 8px; }
 .pick + .pick { border-top: 1px solid var(--line); padding-top: 14px; }
+.pick.is-left-out .drop-file { color: var(--muted); text-decoration: line-through; }
+.drop > .field.is-check { width: 100%; border-top: 1px solid var(--line); padding-top: 14px; }
+.upload-note { margin-top: 12px; }
+.upload-results { margin-bottom: 14px; }
 .field select {
   width: 100%;
   height: 40px;
@@ -834,6 +842,7 @@ p.list-row-name { margin: 0; color: var(--ink); }
 .dl-name { font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; }
 .dl-text { color: var(--muted); font-size: 13.5px; overflow-wrap: anywhere; }
 .dl.is-failed .dl-text, .dl.is-noreply .dl-text { color: var(--danger); }
+.dl-text.dl-problem { color: var(--danger); }
 .dl.is-offered { background: var(--spruce-wash); }
 .dl.is-done .dl-name, .dl.is-cancelled .dl-name { color: var(--muted); }
 .dl .progress-track { margin-top: 5px; height: 6px; }

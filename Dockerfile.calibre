@@ -1,0 +1,34 @@
+# The same app as in Dockerfile, on Debian instead of Alpine and with calibre
+# installed, so that PDFs and other ebooks can be made into epubs (see
+# "Converting to epub" in DEPLOYMENT.md). About 1 GB larger.
+#
+#   docker build -f Dockerfile.calibre -t shelfmark .
+FROM node:24-trixie-slim
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    DATA_DIR=/data \
+    DOWNLOAD_DIR=/downloads
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends calibre \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json ./
+COPY server ./server
+COPY public ./public
+
+# The database, the uploaded list and the IRC settings live in /data. Mount a
+# volume there. Files received over IRC go to /downloads: mount the folder you
+# want them in at that path, or they are lost when the container is replaced.
+RUN mkdir -p /data /downloads && chown node:node /data /downloads
+VOLUME /data
+
+USER node
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:3000/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+
+CMD ["node", "--disable-warning=ExperimentalWarning", "server/index.js"]

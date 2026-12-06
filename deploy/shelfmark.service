@@ -13,6 +13,9 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=15
 NoNewPrivileges=true
+# If memory runs out while calibre converts a large book, only that
+# conversion is stopped. The app, its IRC connection and any download go on.
+OOMPolicy=continue
 # Downloaded files are readable and writable by the group too, which helps
 # when other containers or a network share use the same folder.
 UMask=0002

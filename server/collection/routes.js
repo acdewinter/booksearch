@@ -1,12 +1,14 @@
 // The /api/collection/* endpoints: what the Collection page shows and
 // changes, and what the reader app on a phone fetches (the list, the files,
-// the covers) and reports back (how far a book has been read).
+// the covers) and reports back (how far a book has been read). Also where a
+// file from your own computer is taken in, and made into an epub if asked.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { hardcoverIdOf, readJsonBody } from '../auth.js';
+import { CONVERTIBLE } from '../convert.js';
 import { coverStamp } from '../hardcover/service.js';
-import { CollectionError, guessBooks } from './store.js';
+import { CollectionError, EBOOK_FORMATS, guessBooks } from './store.js';
 
 const FILE_TYPES = {
   epub: 'application/epub+zip',
@@ -37,9 +39,11 @@ const DEVICE_POST = new Set(['progress']);
  * @param {import('./store.js').Collection} o.collection
  * @param {import('../hardcover/service.js').Hardcover} o.hardcover
  * @param {string} o.downloadDir
+ * @param {number} o.maxUploadBytes the largest file that may be uploaded
+ * @param {import('../convert.js').Converter} [o.converter]
  * @param {object} http helpers from the web server: sendJson, sendError, sameOrigin
  */
-export function createCollectionRoutes({ collection, hardcover, downloadDir }, { sendJson, sendError, sameOrigin }) {
+export function createCollectionRoutes({ collection, hardcover, downloadDir, maxUploadBytes, converter }, { sendJson, sendError, sameOrigin }) {
   // Books found on Hardcover a moment ago, so one of them can be picked by its id alone.
   const found = new Map(); // "account|book id" -> { facts, at }
 
@@ -127,6 +131,106 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
       }
     }
     return sendJson(req, res, 200, out);
+  }
+
+  /** What the page needs to know before it offers to upload or convert anything. */
+  const intake = () => ({
+    upload: { maxBytes: maxUploadBytes, formats: EBOOK_FORMATS },
+    convert: { available: Boolean(converter?.available), version: converter?.version || undefined, formats: [...CONVERTIBLE] },
+  });
+
+  /** Just after starting, the app may still be finding out whether calibre is there. */
+  const settled = () => converter?.checking || Promise.resolve();
+
+  // ------------------------------------------------------------- uploading
+
+  /**
+   * Take in one file from someone's computer: the body is the file, its name is in X-Filename.
+   * With ?convert=1 it is made into an epub afterwards, and with ?keep=1 the file itself stays too.
+   */
+  function upload(req, res, url) {
+    const refuse = (status, message) => {
+      req.resume();
+      sendError(req, res, status, message);
+    };
+    if (!sameOrigin(req)) return refuse(403, 'Uploads are only accepted from this app.');
+    if (!/^application\/octet-stream/i.test(req.headers['content-type'] || '')) return refuse(415, 'Send the file as application/octet-stream.');
+    const limitMb = Math.round(maxUploadBytes / 1024 / 1024);
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared > maxUploadBytes) return refuse(413, `This file is larger than the ${limitMb} MB limit.`);
+
+    let fileName = '';
+    try {
+      fileName = decodeURIComponent(String(req.headers['x-filename'] || ''));
+    } catch {
+      // refused below, for want of a name
+    }
+    let slot;
+    try {
+      slot = collection.incoming(fileName, declared);
+    } catch (err) {
+      if (err instanceof CollectionError) return refuse(err.status, err.message);
+      throw err;
+    }
+
+    const out = fs.createWriteStream(slot.tmp);
+    let received = 0;
+    let failed = false;
+    const fail = (status, message) => {
+      if (failed) return;
+      failed = true;
+      req.unpipe(out);
+      out.destroy();
+      fs.rm(slot.tmp, { force: true }, () => {});
+      if (!res.headersSent) {
+        res.setHeader('Connection', 'close');
+        sendError(req, res, status, message);
+      }
+      req.resume();
+    };
+    req.on('data', (chunk) => {
+      received += chunk.length;
+      if (received > maxUploadBytes) fail(413, `This file is larger than the ${limitMb} MB limit.`);
+    });
+    req.on('close', () => {
+      if (!req.complete) fail(400, 'The upload was interrupted.');
+    });
+    req.on('error', () => fail(400, 'The upload was interrupted.'));
+    out.on('error', (err) => fail(err.code === 'ENOSPC' ? 507 : 500, err.code === 'ENOSPC' ? 'The disk filled up while the file was being saved.' : `Could not save the upload: ${err.message}`));
+    out.on('finish', () => {
+      if (failed) return;
+      if (received === 0) {
+        fail(400, `“${slot.name}” is empty.`);
+        return;
+      }
+      settled().then(() => {
+        const kept = slot.keep();
+        const answer = {
+          ok: true, path: kept.path, name: kept.path, size: received, format: slot.format,
+          existed: kept.existed || undefined,
+          // Sent before and given a title since: there is nothing left to do with it.
+          book: (kept.existed && collection.titleOfFile(kept.path)) || undefined,
+        };
+        if (url.searchParams.get('convert') === '1' && slot.format !== 'epub') {
+          // The file is in either way. When it cannot be converted, the answer says why.
+          try {
+            collection.convert(kept.path, { removeSource: url.searchParams.get('keep') !== '1' && !kept.existed });
+            answer.converting = true;
+          } catch (err) {
+            if (!(err instanceof CollectionError)) throw err;
+            answer.notConverted = err.message;
+          }
+        }
+        sendJson(req, res, 200, answer);
+      }).catch((err) => {
+        failed = true;
+        if (err instanceof CollectionError) return sendError(req, res, err.status, err.message);
+        console.error(err);
+        return sendError(req, res, 500, 'Something went wrong on the server.');
+      });
+    });
+    req.pipe(out);
+    return undefined;
   }
 
   // ---------------------------------------------------------------- files
@@ -247,6 +351,13 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
       const commands = Array.isArray(body.commands) ? body.commands.slice(0, 200) : [];
       for (const command of commands) collection.expect(command, body.book, account);
     },
+    async convert(body) {
+      await settled();
+      return { conversion: collection.convert(body.path, { removeSource: body.removeSource === true }) };
+    },
+    'convert-dismiss': (body) => {
+      collection.dismissConversion(body.path);
+    },
     progress(body, account, session) {
       return {
         progress: collection.setProgress(account, body.file, { ...body, device: body.device || session.device?.name || 'Web' }),
@@ -279,7 +390,9 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
     if (req.method === 'GET' || req.method === 'HEAD') {
       try {
         if (name === '') {
-          sendJson(req, res, 200, { ...collection.list(account), folder: downloadDir, can: capabilities(account), now: Date.now() });
+          settled().then(() => {
+            sendJson(req, res, 200, { ...collection.list(account), folder: downloadDir, can: capabilities(account), ...intake(), now: Date.now() });
+          }).catch(fail);
         } else if (name === 'owned') {
           sendJson(req, res, 200, { owned: collection.owned() });
         } else if (name === 'file') {
@@ -314,6 +427,15 @@ export function createCollectionRoutes({ collection, hardcover, downloadDir }, {
     if (req.method !== 'POST') {
       req.resume();
       sendError(req, res, 405, 'Method not allowed.');
+      return true;
+    }
+    if (name === 'upload') {
+      try {
+        upload(req, res, url);
+      } catch (err) {
+        req.resume();
+        fail(err);
+      }
       return true;
     }
     const action = Object.hasOwn(actions, name) ? actions[name] : null;

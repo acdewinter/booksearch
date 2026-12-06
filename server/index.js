@@ -8,6 +8,7 @@ import { Auth, createAuthRoutes, hardcoverIdOf } from './auth.js';
 import { Collection } from './collection/store.js';
 import { createCollectionRoutes } from './collection/routes.js';
 import { config } from './config.js';
+import { Converter } from './convert.js';
 import { HardcoverClient } from './hardcover/client.js';
 import { createHardcoverRoutes } from './hardcover/routes.js';
 import { Hardcover } from './hardcover/service.js';
@@ -31,11 +32,14 @@ const hardcover = new Hardcover({
   client: new HardcoverClient({ ...config.hardcover, userAgent: `Shelfmark/${config.version || 'dev'}` }),
   dataDir: config.dataDir,
 });
+// Makes epubs out of PDFs and other ebooks, with calibre when that is installed.
+const converter = new Converter({ dataDir: config.dataDir, command: config.ebookConvert });
 // The books you have: files in the download folder, each tied to a title.
 const collection = new Collection({
   dataDir: config.dataDir,
   downloadDir: config.downloadDir,
   fetchCover: (url, stem) => hardcover.coverFromUrl(url, stem),
+  converter,
 });
 const auth = new Auth({
   dataDir: config.dataDir,
@@ -133,6 +137,7 @@ function boot() {
   auth.load();
   hardcover.load();
   collection.load();
+  collection.tidy();
 
   const opened = library.open();
   if (store.lists.length === 0) {
@@ -274,7 +279,9 @@ function sameOrigin(req) {
 const http_ = { sendJson, sendError, sameOrigin };
 const ircRoutes = createIrcRoutes(irc, http_);
 const hardcoverRoutes = createHardcoverRoutes({ auth, hardcover, library, appUrl: config.appUrl, owned: () => collection.owned() }, http_);
-const collectionRoutes = createCollectionRoutes({ collection, hardcover, downloadDir: config.downloadDir }, http_);
+const collectionRoutes = createCollectionRoutes({
+  collection, hardcover, converter, downloadDir: config.downloadDir, maxUploadBytes: config.maxUploadBytes,
+}, http_);
 const authRoutes = createAuthRoutes(auth, http_, (session) => {
   const userId = hardcoverIdOf(session.account);
   return { hardcover: userId ? hardcover.describe(userId) : null };
@@ -497,6 +504,12 @@ irc.on('event', (name, item) => {
   }).catch((err) => console.error(err));
 });
 collection.onChange(() => irc.emit('event', 'collection', { at: Date.now() }));
+// A file was made into an epub, or could not be: the pages that are open say so.
+collection.onConverted((result) => {
+  if (result.error) console.log(`Could not convert "${result.name}": ${result.error}`);
+  else console.log(`Made "${result.epub.path}" from "${result.name}"${result.book ? ` and added it to "${result.book.title}"` : ''}.`);
+  irc.emit('event', 'converted', result);
+});
 
 boot();
 irc.start();
@@ -516,12 +529,18 @@ server.listen(config.port, config.host, () => {
   } else if (config.hardcover.clientId || config.hardcover.clientSecret) {
     console.log('Hardcover needs both HARDCOVER_CLIENT_ID and HARDCOVER_CLIENT_SECRET: it is off until both are set.');
   }
+  converter.check().then((found) => {
+    console.log(found
+      ? `Calibre ${found.version} is installed: PDFs and other ebooks can be made into epubs.`
+      : `Calibre was not found${config.ebookConvert ? ` at ${config.ebookConvert}` : ''}: files can be uploaded, but not converted to epub (see DEPLOYMENT.md).`);
+  });
   if (!auth.required) {
     console.log('No sign-in is set up: anyone who can reach this address can use the app, including the IRC connection.');
   }
 });
 
 function shutdown() {
+  converter.stop();
   irc.shutdown();
   ircRoutes.close();
   auth.flush();

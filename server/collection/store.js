@@ -16,11 +16,16 @@
 //
 // The download folder is shared by everyone who can sign in, and so is the
 // collection. Reading progress is kept per account.
+//
+// Files also come in from your own computer (see incoming()), and a file that
+// is not an epub can be made into one beside it (see convert()), which is
+// what the reader app opens.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AudioError, PLAYABLE, readAudio } from '../audio.js';
+import { CONVERTIBLE, ConvertError } from '../convert.js';
 import { EpubError, readEpub, readEpubStructure } from '../epub.js';
 import { fold, words } from '../match.js';
 import { buildSync } from '../sync.js';
@@ -33,7 +38,10 @@ const EXPECT_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_EXPECTED = 500;
 const COVER_EXTS = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.avif': 'image/avif' };
 
-const EBOOK = new Set(['epub', 'mobi', 'azw', 'azw3', 'kfx', 'pdf', 'fb2', 'djvu', 'lit', 'cbz', 'cbr', 'txt', 'rtf', 'doc', 'docx']);
+const EBOOK = new Set([
+  'epub', 'mobi', 'azw', 'azw3', 'azw4', 'prc', 'kfx', 'pdf', 'fb2', 'fbz', 'djvu', 'lit', 'lrf', 'pdb', 'chm', 'htmlz',
+  'cbz', 'cbr', 'txt', 'rtf', 'doc', 'docx', 'odt',
+]);
 const AUDIO = new Set(['mp3', 'm4b', 'm4a', 'flac', 'ogg', 'opus', 'aac', 'wav', 'wma']);
 const ARCHIVE = new Set(['zip', 'rar', '7z', 'tar', 'gz']);
 const IMAGE = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
@@ -42,8 +50,13 @@ const IMAGE_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', w
 const DISC = /^(cd|disc|disk|part|volume|vol)[ ._-]*\d+([ ._-]*of[ ._-]*\d+)?$/i;
 const MAX_TRACKS = 2000;
 const MAX_PROBES = 6000;
-// What is left free on the disk after unpacking an archive.
+// What is left free on the disk after unpacking an archive or taking in an upload.
 const SPARE_BYTES = 200 * 1024 * 1024;
+// What an upload or a conversion leaves behind when the app stops in the middle of it.
+const LEFTOVER = /^\.(upload|convert)-[0-9a-f]+\.tmp$/;
+const FAILED_SHOWN_MS = 60 * 60 * 1000;
+// A scan of a book comes out of a conversion as pictures of its pages, with next to no text.
+const MIN_TEXT = 300;
 
 /** 2, 10, 1 in the order a person would put them, not as text. */
 const natural = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
@@ -126,8 +139,48 @@ function unpackLayout(wanted) {
   return out;
 }
 
+/**
+ * A file name from someone's computer, made safe to keep in the download folder: no folders, no
+ * characters a file system refuses, not hidden, and not too long. Empty when nothing is left.
+ */
+function safeName(raw) {
+  const base = String(raw || '').split(/[\\/]/).pop().normalize('NFC')
+    .replace(/[\0-\x1f\x7f<>:"|?*]/g, '').replace(/\s+/g, ' ').trim().replace(/^[.\s]+/, '');
+  const ext = path.extname(base);
+  let stem = base.slice(0, base.length - ext.length).trim();
+  while (stem && Buffer.byteLength(stem + ext) > 200) stem = stem.slice(0, -1).trim();
+  return stem ? stem + ext : '';
+}
+
+/** Whether two files hold the same bytes. */
+function sameBytes(a, b) {
+  let fa;
+  let fb;
+  try {
+    fa = fs.openSync(a, 'r');
+    fb = fs.openSync(b, 'r');
+    if (fs.fstatSync(fa).size !== fs.fstatSync(fb).size) return false;
+    const one = Buffer.alloc(1024 * 1024);
+    const two = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const got = fs.readSync(fa, one, 0, one.length, null);
+      if (fs.readSync(fb, two, 0, two.length, null) !== got) return false;
+      if (!got) return true;
+      if (one.compare(two, 0, got, 0, got) !== 0) return false;
+    }
+  } catch {
+    return false;
+  } finally {
+    if (fa !== undefined) fs.closeSync(fa);
+    if (fb !== undefined) fs.closeSync(fb);
+  }
+}
+
 /** A name without the numbers that tell its parts apart: "Heart-Part01.mp3" and "Heart-Part02.mp3" come out alike. */
 const partSkeleton = (name) => fold(name).replace(/\d+/g, '#').replace(/\s+/g, ' ');
+
+/** The kinds of file that count as an ebook, which are the ones that can be uploaded. */
+export const EBOOK_FORMATS = [...EBOOK];
 
 export function formatOf(name) {
   return path.extname(name).slice(1).toLowerCase();
@@ -184,6 +237,7 @@ export class Collection {
    * @param {string} o.downloadDir the folder the files are in
    * @param {(url: string, stem: string) => Promise<{file: string, type: string} | null>} [o.fetchCover]
    *        fetch a cover image from Hardcover into `stem` + its extension
+   * @param {import('../convert.js').Converter} [o.converter] makes epubs out of other ebooks; without it nothing is converted
    */
   constructor(o) {
     this.statePath = path.join(o.dataDir, 'collection.json');
@@ -200,6 +254,11 @@ export class Collection {
     this.probes = new Map();    // "path|size|mtime" -> what readAudio() said, or the error it gave
     this.unpacking = new Map(); // archive path -> the promise of the folder it is unpacked into
     this.syncs = new Map();     // book id -> { key, sync }
+    this.converter = o.converter || null;
+    this.workDir = path.join(o.dataDir, 'convert-tmp');
+    this.jobs = new Map();      // path of a file being made into an epub -> { path, name, format, state, error, ... }
+    this.convertQueue = Promise.resolve(); // one conversion at a time
+    this.convertedListeners = new Set();
   }
 
   load() {
@@ -237,6 +296,11 @@ export class Collection {
 
   #changed() {
     this.#save();
+    this.#notify();
+  }
+
+  /** Something to show changed that is not kept in the collection's file: a new file in the folder, a conversion under way. */
+  #notify() {
     for (const fn of this.listeners) fn();
   }
 
@@ -517,6 +581,12 @@ export class Collection {
     }
   }
 
+  /** The title a file in the download folder belongs to, if it has one. */
+  titleOfFile(relPath) {
+    const found = this.#byPath(text(relPath, 1000));
+    return found ? { id: found.book.id, title: found.book.title } : null;
+  }
+
   byHardcoverId(hardcoverId) {
     for (const book of this.books.values()) if (book.hardcoverId === hardcoverId) return book;
     return null;
@@ -655,6 +725,7 @@ export class Collection {
     return {
       books: [...this.books.values()].map((b) => this.#publicBook(b, files, account)).sort((a, b) => b.addedAt - a.addedAt),
       loose: this.#loose(files),
+      conversions: this.conversions(files),
     };
   }
 
@@ -1026,6 +1097,241 @@ export class Collection {
     this.books.delete(book.id);
     this.#dropCovers(book.id);
     this.#changed();
+  }
+
+  // ------------------------------------------------ files from your computer
+
+  /** A name in a folder that no file has yet: "Book.epub", or "Book (2).epub" when that is taken. */
+  #freeName(dir, name) {
+    const ext = path.extname(name);
+    const stem = name.slice(0, name.length - ext.length);
+    let target = path.join(dir, name);
+    for (let i = 2; fs.existsSync(target); i += 1) target = path.join(dir, `${stem} (${i})${ext}`);
+    return target;
+  }
+
+  /** Remove what an upload or a conversion left behind when the app stopped in the middle of it. */
+  tidy() {
+    fs.rmSync(this.workDir, { recursive: true, force: true });
+    const walk = (dir, depth) => {
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (depth < MAX_DEPTH && !entry.name.startsWith('.')) walk(path.join(dir, entry.name), depth + 1);
+        } else if (LEFTOVER.test(entry.name)) {
+          fs.rmSync(path.join(dir, entry.name), { force: true });
+        }
+      }
+    };
+    walk(this.downloadDir, 0);
+  }
+
+  /**
+   * Make room for a file that is being uploaded. It is written out of sight first, and only shows
+   * up in the download folder, under its own name, once all of it has arrived and it is what its
+   * name says.
+   *
+   * @param {string} fileName the name it has on the computer it comes from
+   * @param {number} [bytes]  how large it is said to be
+   * @returns {{name: string, format: string, tmp: string, keep: () => {path: string, existed: boolean}, discard: () => void}}
+   *   write the file to `tmp`, then call keep() for its path inside the download folder (`existed`:
+   *   the very same file was there already, and that one is kept), or discard().
+   *   Throws CollectionError when the file is not one the collection takes.
+   */
+  incoming(fileName, bytes = 0) {
+    const name = safeName(fileName);
+    const format = formatOf(name);
+    if (!name) throw new CollectionError('That file has no name it can be kept under.');
+    if (kindOf(format) !== 'ebook') {
+      throw new CollectionError(`“${name}” is not an ebook, so it cannot be uploaded here. Epubs, PDFs, Kindle files and documents can.`, 415);
+    }
+    try {
+      fs.mkdirSync(this.downloadDir, { recursive: true });
+      fs.accessSync(this.downloadDir, fs.constants.W_OK);
+    } catch {
+      throw new CollectionError('The download folder cannot be written to, so nothing can be uploaded.', 500);
+    }
+    try {
+      const free = fs.statfsSync(this.downloadDir);
+      if (bytes && free.bavail * free.bsize < bytes + SPARE_BYTES) {
+        throw new CollectionError('There is not enough room on the disk for this file.', 507);
+      }
+    } catch (err) {
+      if (err instanceof CollectionError) throw err;
+      // the room cannot be told here: try, and fail if it runs out
+    }
+
+    const tmp = path.join(this.downloadDir, `.upload-${crypto.randomBytes(6).toString('hex')}.tmp`);
+    const discard = () => fs.rmSync(tmp, { force: true });
+    const keep = () => {
+      try {
+        if (format === 'epub') {
+          try {
+            readEpub(tmp);
+          } catch (err) {
+            throw new CollectionError(`“${name}” is not an epub that can be read${err instanceof EpubError ? `: ${err.message}` : '.'}`);
+          }
+        } else if (format === 'pdf') {
+          const fd = fs.openSync(tmp, 'r');
+          const head = Buffer.alloc(1024);
+          const got = fs.readSync(fd, head, 0, head.length, 0);
+          fs.closeSync(fd);
+          if (!head.subarray(0, got).includes('%PDF-')) throw new CollectionError(`“${name}” is not a PDF, whatever its name says.`);
+        }
+        // Sent a second time: the copy that is there stays, and nothing is doubled.
+        const there = path.join(this.downloadDir, name);
+        if (fs.existsSync(there) && sameBytes(there, tmp)) {
+          discard();
+          return { path: name, existed: true };
+        }
+        const target = this.#freeName(this.downloadDir, name);
+        fs.renameSync(tmp, target);
+        this.scan({ force: true });
+        this.#notify();
+        return { path: path.basename(target), existed: false };
+      } catch (err) {
+        discard();
+        throw err;
+      }
+    };
+    return { name, format, tmp, keep, discard };
+  }
+
+  // --------------------------------------------------------- making an epub
+
+  /** Called with { name, epub?: {path, name}, book?: {id, title}, error?: string } when a conversion ends. */
+  onConverted(fn) {
+    this.convertedListeners.add(fn);
+  }
+
+  #publicJob(job) {
+    return { path: job.path, name: job.name, state: job.state, error: job.error || undefined, startedAt: job.startedAt || undefined };
+  }
+
+  /** The files that are being made into an epub, waiting for it, or that could not be. */
+  conversions(files = this.scan()) {
+    const now = Date.now();
+    for (const [key, job] of this.jobs) {
+      // A failure is shown for a while, or until its file is gone.
+      if (job.state === 'failed' && (now - job.endedAt > FAILED_SHOWN_MS || !files.has(key))) this.jobs.delete(key);
+    }
+    return [...this.jobs.values()].map((job) => this.#publicJob(job));
+  }
+
+  /**
+   * Make an epub out of a file in the download folder: a PDF, a Kindle file, a document. The epub
+   * is written beside it under the same name. When the file belongs to a title, the epub is added
+   * to that title; otherwise it waits to be sorted like any new file.
+   *
+   * This only starts it: converting takes a while, one file at a time. See conversions() and onConverted().
+   *
+   * @param {string} relPath
+   * @param {object} [o]
+   * @param {boolean} [o.removeSource] delete the file once its epub is made (only while it belongs to no title)
+   */
+  convert(relPath, { removeSource = false } = {}) {
+    const abs = this.#inside(relPath);
+    const files = this.scan();
+    const rel = abs ? path.relative(this.downloadDir, abs).split(path.sep).join('/') : '';
+    const known = rel && files.get(rel);
+    if (!known) throw new CollectionError('That file is no longer in the download folder.', 404);
+    const format = formatOf(known.name);
+    if (format === 'epub') throw new CollectionError('This file is an epub already.');
+    if (!CONVERTIBLE.has(format)) throw new CollectionError(`${format ? format.toUpperCase() : 'These'} files cannot be made into an epub.`);
+    if (!this.converter?.available) {
+      throw new CollectionError('Calibre is not installed on the server, so files cannot be converted. DEPLOYMENT.md says how to add it.', 501);
+    }
+    const waiting = this.jobs.get(rel);
+    if (waiting && waiting.state !== 'failed') return this.#publicJob(waiting);
+
+    const job = { path: rel, name: known.name, format, state: 'waiting', error: '', removeSource, startedAt: 0, endedAt: 0 };
+    this.jobs.set(rel, job);
+    this.convertQueue = this.convertQueue.then(() => this.#convertNow(job)).catch((err) => console.error(err));
+    this.#notify();
+    return this.#publicJob(job);
+  }
+
+  /** Stop showing a conversion that failed, or take back one that has not started yet. */
+  dismissConversion(relPath) {
+    const job = this.jobs.get(text(relPath, 1000));
+    if (!job || job.state === 'working') return;
+    this.jobs.delete(job.path);
+    this.#notify();
+  }
+
+  async #convertNow(job) {
+    if (this.jobs.get(job.path) !== job) return; // taken back while it waited
+    job.state = 'working';
+    job.startedAt = Date.now();
+    this.#notify();
+
+    const source = this.#inside(job.path);
+    let work = null;
+    let result = null;
+    try {
+      if (!source || !fs.existsSync(source)) throw new CollectionError('The file is no longer in the download folder.');
+      fs.mkdirSync(this.workDir, { recursive: true });
+      work = fs.mkdtempSync(path.join(this.workDir, 'job-'));
+      const scratch = path.join(work, 'tmp');
+      fs.mkdirSync(scratch);
+      const made = path.join(work, 'book.epub');
+      await this.converter.convert(source, made, { workDir: scratch });
+
+      // What came out has to be a book that can be read, with words in it.
+      let letters = 0;
+      try {
+        readEpub(made);
+        letters = readEpubStructure(made).spine.reduce((sum, s) => sum + s.chars, 0);
+      } catch {
+        throw new CollectionError('What calibre made of this file is not an epub that can be read.');
+      }
+      if ((job.format === 'pdf' || job.format === 'djvu') && letters < MIN_TEXT) {
+        throw new CollectionError(`This ${job.format === 'pdf' ? 'PDF' : 'file'} holds pictures of its pages (a scan) and no text, so an epub of it would read no better.`);
+      }
+
+      // Beside the file it was made from. Copied in out of sight, then given its name in one step.
+      const dir = path.dirname(source);
+      const hidden = path.join(dir, `.convert-${crypto.randomBytes(6).toString('hex')}.tmp`);
+      let target;
+      try {
+        await fs.promises.copyFile(made, hidden);
+        target = this.#freeName(dir, `${path.basename(source, path.extname(source))}.epub`);
+        fs.renameSync(hidden, target);
+      } catch (err) {
+        fs.rmSync(hidden, { force: true });
+        throw new CollectionError(err.code === 'ENOSPC' ? 'The disk filled up while the epub was being saved.' : `The epub could not be saved in the download folder: ${err.message}`);
+      }
+      const epub = path.relative(this.downloadDir, target).split(path.sep).join('/');
+      this.scan({ force: true });
+
+      // The epub of a file that has a title belongs to that title too.
+      const tied = this.#byPath(job.path);
+      let book = null;
+      if (tied && !tied.file.audio) {
+        book = this.attach(epub, { book: tied.book.id });
+      } else if (!tied && job.removeSource) {
+        fs.rmSync(source, { force: true });
+        this.scan({ force: true });
+      }
+      result = { name: job.name, epub: { path: epub, name: path.basename(epub) }, book: book ? { id: book.id, title: book.title } : undefined };
+      this.jobs.delete(job.path);
+    } catch (err) {
+      const mine = err instanceof CollectionError || err instanceof ConvertError;
+      if (!mine) console.error(err);
+      job.state = 'failed';
+      job.endedAt = Date.now();
+      job.error = mine ? err.message : 'Something went wrong on the server while converting.';
+      result = { name: job.name, error: job.error };
+    } finally {
+      if (work) fs.rmSync(work, { recursive: true, force: true });
+    }
+    this.#notify();
+    for (const fn of this.convertedListeners) fn(result);
   }
 
   // ------------------------------------------------- downloads asked for a book

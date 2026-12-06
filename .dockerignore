@@ -11,6 +11,7 @@ downloads
 !public/**/*.txt
 *.md
 Dockerfile
+Dockerfile.calibre
 docker-compose.yml
 .env
 .env.*

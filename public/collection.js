@@ -1,7 +1,8 @@
 // The Collection page: the books you have, each tied to files in the
 // download folder (an ebook, an audiobook, or both), how far each has been
 // read or listened to in the reader app, and the files that still have to be
-// given a title.
+// given a title. Books can be uploaded from the device the page is open on,
+// and a PDF or Kindle file made into an epub on the server.
 
 import { $, askConfirm, formatBytes, getJson, h, icon, n, plural, postJson, setChildren, toast } from './dom.js';
 import { ago, audioLength, coverEl, day, seriesLabel } from './library.js';
@@ -60,7 +61,292 @@ function audiobookFacts(files, format, duration) {
   return [files > 1 ? `${n(files)} ${formatLabel(format)} files` : formatLabel(format), audioLength(duration)].filter(Boolean).join(' · ');
 }
 
+/** "Book.Name.EPUB" -> "epub" */
+const extOf = (name) => (name.lastIndexOf('.') > 0 ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '');
+
+/** Whether the server can make an epub out of a file of this kind right now. */
+const canConvert = (format) => Boolean(memory.data?.convert?.available && memory.data.convert.formats.includes(format));
+
+/** What is being done about making a file into an epub, if anything: { state, error }. */
+const conversionOf = (path) => memory.data?.conversions?.find((c) => c.path === path) || null;
+
+/** A bar that moves without saying how far it is, for work whose end cannot be told. */
+const busyBar = (label) => h('div', { class: 'progress-track is-unknown', role: 'progressbar', 'aria-label': label }, h('div', { class: 'progress-bar' }));
+
+/**
+ * The lines under a file that say how making its epub is going, and the button that starts it.
+ * @param {{path: string, name: string, format: string}} file
+ * @param {object} o
+ * @param {string} o.started what to say once it has started
+ * @param {() => void} o.onChange
+ * @returns {{lines: Array<HTMLElement>, button: HTMLElement | null}}
+ */
+function conversionParts(file, { started, onChange }) {
+  const job = conversionOf(file.path);
+  const lines = [];
+  const act = (name, body, after) => async (e) => {
+    const pressed = e.currentTarget;
+    pressed.disabled = true;
+    try {
+      await postJson(`/api/collection/${name}`, body);
+      after?.();
+      onChange();
+    } catch (err) {
+      toast(err.message);
+      pressed.disabled = false;
+    }
+  };
+  if (job?.state === 'working') {
+    lines.push(h('p', { class: 'dl-text' }, 'Being made into an epub. A long book can take a few minutes.'), busyBar(`Converting ${file.name}`));
+  } else if (job?.state === 'waiting') {
+    lines.push(h('p', { class: 'dl-text' }, 'Waiting its turn to be made into an epub. ',
+      h('button', { type: 'button', class: 'text-button', onclick: act('convert-dismiss', { path: file.path }) }, 'Don’t convert')));
+  } else if (job?.state === 'failed') {
+    lines.push(h('p', { class: 'dl-text dl-problem' }, `No epub was made: ${job.error} `,
+      h('button', { type: 'button', class: 'text-button', onclick: act('convert-dismiss', { path: file.path }) }, 'Hide this')));
+  }
+  const idle = !job || job.state === 'failed';
+  const button = idle && canConvert(file.format) ? h('button', {
+    type: 'button', class: 'button is-quiet',
+    title: 'Make an epub out of this file, which reads better and opens in the reader app. The file itself stays.',
+    onclick: act('convert', { path: file.path }, () => toast(started, { done: true })),
+  }, job ? 'Try again' : 'Convert to epub') : null;
+  return { lines, button };
+}
+
 // ------------------------------------------------------------- the dialogs
+
+/** Send one file to the server's download folder. Resolves with what the server says it did with it. */
+function sendBook(file, { convert, keep }, onProgress, sending) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    sending.xhr = xhr;
+    xhr.open('POST', `/api/collection/upload${convert ? `?convert=1${keep ? '&keep=1' : ''}` : ''}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      let body = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        // not JSON
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body?.path) return resolve(body);
+      return reject(new Error(body?.error || `Uploading ${file.name} failed (${xhr.status}).`));
+    };
+    xhr.onerror = () => reject(new Error('The upload was interrupted. Check your connection and try again.'));
+    xhr.onabort = () => reject(new Error('The upload was stopped.'));
+    xhr.send(file);
+  });
+}
+
+/**
+ * Upload books from this device into the download folder, where they wait to be given a title.
+ * Files that are not epubs can be made into one on the way.
+ *
+ * @param {File[]} [dropped] files to start with, such as ones dropped on the page
+ * @param {object} o
+ * @param {() => void} o.onDone        the folder may have changed
+ * @param {(file: {path: string, name: string}) => void} o.onOne a single book was uploaded: say which book it is
+ */
+export function openUpload(dropped, { onDone, onOne }) {
+  const dialog = $('upload-dialog');
+  const body = $('upload-body');
+  const limit = memory.data?.upload?.maxBytes || 0;
+  const formats = memory.data?.upload?.formats || ['epub'];
+  const convert = memory.data?.convert || { available: false, formats: [] };
+  const sending = { xhr: null, alive: true };
+  let next = null;
+  const fileInput = h('input', { type: 'file', multiple: true, class: 'visually-hidden', tabindex: '-1' });
+
+  dialog.addEventListener('close', () => {
+    sending.alive = false;
+    sending.xhr?.abort();
+    onDone();
+    next?.();
+  }, { once: true });
+  // A file let go of beside the box must not make the browser open it in place of the app.
+  if (!dialog.dataset.guarded) {
+    dialog.dataset.guarded = 'yes';
+    for (const type of ['dragover', 'drop']) dialog.addEventListener(type, (e) => e.preventDefault());
+  }
+
+  function idle(error) {
+    const drop = h('div', { class: 'drop' },
+      h('p', null, 'Drop books here, or choose them from this device. You can add several at once.'),
+      h('div', { class: 'drop-actions' },
+        h('button', { type: 'button', class: 'button is-primary', onclick: () => fileInput.click() }, icon('upload'), 'Choose files'),
+      ),
+    );
+    drop.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      drop.classList.add('is-over');
+    });
+    drop.addEventListener('dragleave', () => drop.classList.remove('is-over'));
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      drop.classList.remove('is-over');
+      const files = [...(e.dataTransfer?.files || [])];
+      if (files.length) chosen(files);
+    });
+    setChildren(body,
+      h('p', null, convert.available
+        ? 'Epubs go into your collection as they are. A PDF, a Kindle file (MOBI, AZW3) or a document (DOCX, RTF, TXT and the like) can be made into an epub on the way, which reads better on a phone and opens in the reader app.'
+        : 'Epubs open in the reader app. Other ebooks, such as PDFs and Kindle files, are kept as they are.'),
+      error ? h('p', { class: 'callout is-error', role: 'alert' }, error) : null,
+      drop,
+      fileInput,
+      convert.available ? null : h('p', { class: 'field-hint upload-note' },
+        'This server cannot make epubs out of other files yet: that takes calibre, which is not installed on it. DEPLOYMENT.md in the app’s folder says how to add it.'),
+    );
+  }
+
+  function chosen(files) {
+    const picks = files.map((file, i) => {
+      const format = extOf(file.name);
+      const problem = !formats.includes(format) ? 'Not an ebook, so it is left out.'
+        : limit && file.size > limit ? `Over the ${formatBytes(limit)} upload limit, so it is left out.`
+          : file.size === 0 ? 'An empty file, so it is left out.' : '';
+      const convertible = !problem && format !== 'epub' && convert.formats.includes(format);
+      const box = convertible && convert.available ? h('input', { type: 'checkbox', id: `upload-convert-${i}` }) : null;
+      if (box) box.checked = true;
+      return {
+        file,
+        problem,
+        convertible,
+        convert: () => Boolean(box?.checked),
+        box,
+        el: h('li', { class: `pick${problem ? ' is-left-out' : ''}` },
+          h('p', { class: 'drop-file' }, `${file.name} (${formatBytes(file.size)})`),
+          problem ? h('p', { class: 'field-hint' }, problem) : null,
+          box ? h('div', { class: 'field is-check' }, h('label', null, box, h('span', null, 'Convert to epub'))) : null,
+          convertible && !convert.available ? h('p', { class: 'field-hint' }, `Uploaded as ${formatLabel(format)}: this server cannot convert yet.`) : null,
+        ),
+      };
+    });
+    const good = picks.filter((p) => !p.problem);
+    if (!good.length) {
+      idle(picks.length === 1 ? `${picks[0].file.name}: ${picks[0].problem.replace(', so it is left out', '')}` : 'None of these files are ebooks that can be uploaded.');
+      return;
+    }
+
+    // What happens to a file once its epub is made is asked once, for all of them.
+    const keepBox = h('input', { type: 'checkbox' });
+    const keepField = h('div', { class: 'field is-check' },
+      h('label', null, keepBox, h('span', null, 'Keep the original files on the server too')),
+      h('p', { class: 'field-hint' }, 'Otherwise only the epub is kept there. The files on this device are not touched either way.'));
+    const showKeep = () => {
+      keepField.hidden = !good.some((p) => p.convert());
+    };
+    for (const p of good) p.box?.addEventListener('change', showKeep);
+    showKeep();
+
+    setChildren(body,
+      h('div', { class: 'drop' },
+        h('ul', { class: 'picks' }, picks.map((p) => p.el)),
+        keepField,
+        h('div', { class: 'drop-actions' },
+          h('button', { type: 'button', class: 'button is-primary', onclick: () => run(good, keepBox.checked) },
+            icon('upload'), good.length === 1 ? 'Upload' : `Upload ${n(good.length)} files`),
+          h('button', { type: 'button', class: 'button is-quiet', onclick: () => idle() }, 'Choose different files'),
+        ),
+      ),
+      fileInput,
+    );
+  }
+
+  async function run(picks, keep) {
+    const label = h('p', { class: 'drop-file' });
+    const text = h('span');
+    const percent = h('span');
+    const bar = h('div', { class: 'progress-bar' });
+    const track = h('div', { class: 'progress-track', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, bar);
+    const show = (fraction) => {
+      const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+      percent.textContent = `${pct}%`;
+      bar.style.width = `${pct}%`; // set this way because the page's rules forbid style attributes
+      track.setAttribute('aria-valuenow', String(pct));
+    };
+    text.textContent = 'Uploading…';
+    setChildren(body, h('div', { class: 'drop' }, label,
+      h('div', { class: 'progress' }, h('div', { class: 'progress-label' }, text, percent), track),
+      h('div', { class: 'drop-actions' }, h('button', { type: 'button', class: 'button is-quiet', onclick: () => dialog.close() }, 'Stop'))));
+
+    const total = picks.reduce((sum, p) => sum + p.file.size, 0) || 1;
+    const results = [];
+    let sent = 0;
+    for (const [i, pick] of picks.entries()) {
+      if (!sending.alive) return;
+      label.textContent = picks.length > 1 ? `${pick.file.name} (${i + 1} of ${picks.length})` : pick.file.name;
+      const base = sent;
+      show(base / total);
+      try {
+        const res = await sendBook(pick.file, { convert: pick.convert(), keep }, (f) => show((base + f * pick.file.size) / total), sending);
+        results.push({ pick, res });
+      } catch (err) {
+        if (!sending.alive) return;
+        results.push({ pick, error: err.message });
+      }
+      sent += pick.file.size;
+    }
+    sending.xhr = null;
+    if (sending.alive) finished(results);
+  }
+
+  function finished(results) {
+    const ok = results.filter((r) => r.res);
+    // One book, there and ready: straight on to saying which book it is.
+    if (results.length === 1 && ok.length === 1 && !ok[0].res.converting && !ok[0].res.notConverted) {
+      const { res } = ok[0];
+      if (res.book) {
+        toast(`“${res.name}” is in your collection already, as ${res.book.title}.`, { done: true });
+      } else {
+        next = () => onOne({ path: res.path, name: res.name });
+        toast(res.existed ? `“${res.name}” was on the server already.` : `Uploaded “${res.name}”.`, { done: true });
+      }
+      dialog.close();
+      return;
+    }
+    const converting = ok.filter((r) => r.res.converting).length;
+    const row = ({ pick, res, error }) => h('li', { class: `dl${error ? ' is-failed' : ''}` }, h('div', { class: 'dl-main' },
+      h('p', { class: 'dl-name' }, res?.name || pick.file.name),
+      h('p', { class: 'dl-text' }, error
+        || (res.converting ? 'Uploaded. It is being made into an epub now.'
+          : res.notConverted ? `Uploaded as it is. ${res.notConverted}`
+            : res.book ? `In your collection already, as ${res.book.title}.`
+              : res.existed ? 'Was on the server already.' : 'Uploaded.')),
+    ));
+    setChildren(body,
+      ok.length ? h('p', { class: 'callout is-done', role: 'status' },
+        `${plural(ok.length, 'file')} uploaded.`,
+        converting ? ` ${converting === ok.length ? (converting === 1 ? 'It is' : 'They are') : `${n(converting)} of them ${converting === 1 ? 'is' : 'are'}`} being made into ${converting === 1 ? 'an epub' : 'epubs'}, one at a time.` : '')
+        : h('p', { class: 'callout is-error', role: 'alert' }, results.length === 1 ? 'The file was not uploaded.' : 'None of the files were uploaded.'),
+      h('ul', { class: 'dl-list upload-results' }, results.map(row)),
+      ok.length ? h('p', null, converting
+        ? 'Each epub shows up under “Not sorted yet” on the Collection page when it is ready, usually within a few minutes. There you say which book it is.'
+        : 'They wait under “Not sorted yet” on the Collection page, where you say which book each one is.') : null,
+      h('div', { class: 'form-actions' },
+        h('button', { type: 'button', class: 'button is-primary', onclick: () => dialog.close() }, 'Done'),
+        h('button', { type: 'button', class: 'button is-quiet', onclick: () => idle() }, 'Upload more'),
+      ),
+    );
+    onDone();
+  }
+
+  fileInput.addEventListener('change', () => {
+    const files = [...(fileInput.files || [])];
+    fileInput.value = '';
+    if (files.length) chosen(files);
+  });
+
+  if (dropped?.length) chosen(dropped);
+  else idle();
+  dialog.showModal();
+}
 
 /** Tie a loose file to a title: from the library, from Hardcover, or with the file's own details. */
 function openAttach(file, { onDone }) {
@@ -337,6 +623,7 @@ function openBook(book, { onChange, onFind }) {
     return `${formatLabel(file.format)} · ${formatBytes(file.size)}${file.format === 'epub' ? ' · opens in the reader app' : ''}`;
   };
 
+  const hasEpub = book.files.some((f) => f.format === 'epub');
   const fileRow = (file) => {
     const one = file.kind !== 'audiobook' || file.tracks.length === 1;
     const untie = h('button', {
@@ -354,15 +641,25 @@ function openBook(book, { onChange, onFind }) {
         }
       },
     }, 'Untie');
+    // A title without an epub can get one made out of the file it has.
+    const making = file.kind === 'audiobook' || file.missing || (hasEpub && !conversionOf(file.path)) ? { lines: [], button: null } : conversionParts(file, {
+      started: `Making an epub of “${file.name}”. It is added to this title when it is ready.`,
+      onChange: () => {
+        dialog.close();
+        onChange();
+      },
+    });
     return h('li', { class: `dl${file.missing ? ' is-failed' : ''}` },
       h('div', { class: 'dl-main' },
         h('p', { class: 'dl-name' }, file.name),
         h('p', { class: 'dl-text' }, fileText(file)),
+        making.lines,
         file.skipped ? h('p', { class: 'dl-text' }, `${plural(file.skipped, 'file')} in its folder cannot be played and ${file.skipped === 1 ? 'is' : 'are'} left out.`) : null,
         file.archive ? dropArchive(file) : null,
       ),
       h('div', { class: 'dl-actions' },
         // An audiobook of many files has no one file to save.
+        making.button,
         file.missing || !one ? null : h('a', { class: 'button is-quiet', href: `/api/collection/file?id=${encodeURIComponent(file.id)}`, download: file.kind === 'audiobook' ? file.tracks[0].name : file.name }, icon('download'), 'Save'),
         untie,
       ),
@@ -592,21 +889,50 @@ export function mountCollection(container, o = {}) {
   const body = h('div');
   let showAllLoose = false;
 
+  const reload = () => load({ quiet: true });
+  const upload = (files) => {
+    // Not while another dialog is open, and not before the page knows what the server takes.
+    if (!memory.data || document.querySelector('dialog[open]')) return;
+    openUpload(files, { onDone: reload, onOne: (file) => openAttach(file, { onDone: reload }) });
+  };
+  const uploadButton = h('button', { type: 'button', class: 'button is-primary', hidden: true, onclick: () => upload() }, icon('upload'), 'Upload');
+
   container.replaceChildren(
     h('div', { class: 'place' },
-      h('h1', null, 'Collection'),
+      h('div', { class: 'place-row' }, h('h1', null, 'Collection'), uploadButton),
       meta,
     ),
     notes, looseSection, bar, body,
   );
 
-  const reload = () => load({ quiet: true });
+  // Books dropped anywhere on the page are uploaded, instead of the browser opening them.
+  const dropping = new AbortController();
+  let overTimer = null;
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  container.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    container.classList.add('is-over');
+    clearTimeout(overTimer);
+    overTimer = setTimeout(() => container.classList.remove('is-over'), 150);
+  }, { signal: dropping.signal });
+  container.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    container.classList.remove('is-over');
+    const files = [...e.dataTransfer.files];
+    if (files.length) upload(files);
+  }, { signal: dropping.signal });
 
   function looseRow(file) {
     const add = h('button', {
       type: 'button', class: 'button', onclick: () => openAttach(file, { onDone: reload }),
     }, 'Add to collection');
     const folder = file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '';
+    const making = file.folder ? { lines: [], button: null } : conversionParts(file, {
+      started: `Making an epub of “${file.name}”. It shows up here when it is ready.`,
+      onChange: reload,
+    });
     return h('li', { class: 'dl' },
       h('div', { class: 'dl-main' },
         h('p', { class: 'dl-name' }, file.name),
@@ -617,13 +943,15 @@ export function mountCollection(container, o = {}) {
           `arrived ${ago(new Date(file.modifiedAt).toISOString())}`,
           folder ? `in ${folder}` : '',
         ].filter(Boolean).join(' · ')),
+        making.lines,
       ),
-      h('div', { class: 'dl-actions' }, add),
+      h('div', { class: 'dl-actions' }, making.button, add),
     );
   }
 
   function render() {
     const { books, loose, folder } = memory.data;
+    uploadButton.hidden = false;
     const reading = books.filter((b) => b.progress && !b.progress.finished).length;
     setChildren(meta,
       books.length ? `${plural(books.length, 'book')}${reading ? `, ${n(reading)} being read` : ''} · ` : null,
@@ -680,6 +1008,10 @@ export function mountCollection(container, o = {}) {
         h('ul', null,
           h('li', null, 'Pick a book in your Library and get a file for it: when the download finishes, it is added here under that title.'),
           h('li', null, 'Or get any file from Search: it then waits here to be given its title, with a lookup on Hardcover.'),
+          h('li', null, 'Or ', h('button', { type: 'button', class: 'text-button', onclick: () => upload() }, 'upload a book'),
+            memory.data.convert?.available
+              ? ' you have on this device: an epub, or a PDF or Kindle file that is made into an epub on the way.'
+              : ' you have on this device.'),
         ),
         h('p', null, 'Epubs and audiobooks in your collection can be read and listened to on your phone with the ',
           h('button', { type: 'button', class: 'text-button', onclick: openReaderApp }, 'reader app'), '.'),
@@ -733,6 +1065,9 @@ export function mountCollection(container, o = {}) {
     stop() {
       state.alive = false;
       clearTimeout(typing);
+      clearTimeout(overTimer);
+      dropping.abort();
+      container.classList.remove('is-over');
     },
     reload,
   };

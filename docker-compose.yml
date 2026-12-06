@@ -2,7 +2,11 @@
 # (Coolify builds from the Dockerfile directly; see DEPLOYMENT.md.)
 services:
   shelfmark:
-    build: .
+    # DOCKERFILE=Dockerfile.calibre in .env builds the image that can also
+    # convert PDFs and other ebooks to epub (see DEPLOYMENT.md).
+    build:
+      context: .
+      dockerfile: ${DOCKERFILE:-Dockerfile}
     restart: unless-stopped
     ports:
       - "3000:3000"
@@ -16,6 +20,7 @@ services:
       HARDCOVER_ALLOWED_USERS: ${HARDCOVER_ALLOWED_USERS:-}
       APP_URL: ${APP_URL:-}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-512}
+      EBOOK_CONVERT: ${EBOOK_CONVERT:-}
       # Only for senders behind a firewall; also publish the same ports below.
       DCC_PORTS: ${DCC_PORTS:-}
       DCC_PUBLIC_IP: ${DCC_PUBLIC_IP:-}
