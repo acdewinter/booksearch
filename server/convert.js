@@ -139,9 +139,10 @@ export class Converter {
     const found = this.found || await this.check();
     if (!found) throw new ConvertError('Calibre is not installed on the server, so files cannot be converted.');
     const format = path.extname(input).slice(1).toLowerCase();
+    // Calibre's own choices, nothing added. Its extra tidying (--enable-heuristics) was tried for PDFs
+    // and left out again: on a real 26 MB PDF it sat for over twenty minutes on work that takes under
+    // one without it.
     const args = [input, output];
-    // A PDF is lines on pages, not paragraphs: let calibre join the lines, drop the hyphens and find the chapters.
-    if (format === 'pdf') args.push('--enable-heuristics');
 
     await new Promise((resolve, reject) => {
       let child;

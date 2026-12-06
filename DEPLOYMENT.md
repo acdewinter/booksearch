@@ -255,9 +255,8 @@ Good to know:
   when it ends, and, when it fails or runs out of time, the last things
   calibre itself printed.
 - To see calibre at work on one file without Shelfmark in between, run it by
-  hand: `time ebook-convert /downloads/Book.pdf /tmp/test.epub --enable-heuristics`
-  (that is the command Shelfmark runs for a PDF; other files go without
-  the last word).
+  hand: `time ebook-convert /downloads/Book.pdf /tmp/test.epub`
+  (that is the command Shelfmark runs, with nothing added).
 
 Not tested here: all of this was built and tested with a stand-in for
 calibre (`dev/fake-ebook-convert.js`). Calibre itself was not run, neither
