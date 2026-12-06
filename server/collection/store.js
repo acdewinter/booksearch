@@ -1210,7 +1210,12 @@ export class Collection {
   }
 
   #publicJob(job) {
-    return { path: job.path, name: job.name, state: job.state, error: job.error || undefined, startedAt: job.startedAt || undefined };
+    return {
+      path: job.path, name: job.name, state: job.state, error: job.error || undefined, startedAt: job.startedAt || undefined,
+      // How far calibre says it is, once it has said so.
+      percent: job.state === 'working' && job.stage ? job.percent : undefined,
+      stage: job.state === 'working' && job.stage ? job.stage : undefined,
+    };
   }
 
   /** The files that are being made into an epub, waiting for it, or that could not be. */
@@ -1249,17 +1254,26 @@ export class Collection {
     const waiting = this.jobs.get(rel);
     if (waiting && waiting.state !== 'failed') return this.#publicJob(waiting);
 
-    const job = { path: rel, name: known.name, format, state: 'waiting', error: '', removeSource, startedAt: 0, endedAt: 0 };
+    const job = {
+      path: rel, name: known.name, format, state: 'waiting', error: '', removeSource, startedAt: 0, endedAt: 0,
+      percent: 0, stage: '', stopping: new AbortController(), stopped: false,
+    };
     this.jobs.set(rel, job);
     this.convertQueue = this.convertQueue.then(() => this.#convertNow(job)).catch((err) => console.error(err));
     this.#notify();
     return this.#publicJob(job);
   }
 
-  /** Stop showing a conversion that failed, or take back one that has not started yet. */
+  /** Stop showing a conversion that failed, take back one that has not started yet, or stop the one under way. */
   dismissConversion(relPath) {
     const job = this.jobs.get(text(relPath, 1000));
-    if (!job || job.state === 'working') return;
+    if (!job) return;
+    if (job.state === 'working') {
+      // It leaves the list once calibre has really gone (see #convertNow).
+      job.stopped = true;
+      job.stopping.abort();
+      return;
+    }
     this.jobs.delete(job.path);
     this.#notify();
   }
@@ -1280,7 +1294,19 @@ export class Collection {
       const scratch = path.join(work, 'tmp');
       fs.mkdirSync(scratch);
       const made = path.join(work, 'book.epub');
-      await this.converter.convert(source, made, { workDir: scratch });
+      await this.converter.convert(source, made, {
+        workDir: scratch,
+        signal: job.stopping.signal,
+        onProgress: ({ percent, stage }) => {
+          const news = stage !== job.stage;
+          job.percent = percent;
+          job.stage = stage;
+          if (news) {
+            console.log(`Converting "${job.name}": ${stage} (${percent}%), ${Math.round((Date.now() - job.startedAt) / 1000)} s in.`);
+            this.#notify();
+          }
+        },
+      });
 
       // What came out has to be a book that can be read, with words in it.
       let letters = 0;
@@ -1323,15 +1349,24 @@ export class Collection {
     } catch (err) {
       const mine = err instanceof CollectionError || err instanceof ConvertError;
       if (!mine) console.error(err);
-      job.state = 'failed';
-      job.endedAt = Date.now();
-      job.error = mine ? err.message : 'Something went wrong on the server while converting.';
-      result = { name: job.name, error: job.error };
+      if (job.stopped) {
+        // Stopped by hand: nothing failed, and there is nothing to report.
+        this.jobs.delete(job.path);
+        console.log(`Converting "${job.name}" was stopped.`);
+      } else {
+        job.state = 'failed';
+        job.endedAt = Date.now();
+        job.error = mine ? err.message : 'Something went wrong on the server while converting.';
+        result = { name: job.name, error: job.error };
+        // What calibre itself said last, for whoever reads the log to find out why.
+        const tail = String(err.output || '').trim().split(/\r?\n/).slice(-15).join('\n  ');
+        if (tail) console.log(`Calibre's last words on "${job.name}":\n  ${tail}`);
+      }
     } finally {
       if (work) fs.rmSync(work, { recursive: true, force: true });
     }
     this.#notify();
-    for (const fn of this.convertedListeners) fn(result);
+    if (result) for (const fn of this.convertedListeners) fn(result);
   }
 
   // ------------------------------------------------- downloads asked for a book

@@ -240,7 +240,8 @@ Good to know:
 - Converting takes a while and a good deal of memory: around a minute for a
   novel, several for a long PDF with pictures. Files are converted one at a
   time, at low priority, so downloads carry on meanwhile; one that takes
-  more than 20 minutes is stopped. The service is set up so that, if the
+  more than an hour is stopped (`CONVERT_TIMEOUT_MIN` changes that), and
+  **Stop** on its row ends it sooner. The service is set up so that, if the
   container runs out of memory, it is the conversion that is stopped and
   not Shelfmark; the page then says so. How much memory calibre wants for
   a large PDF was not measured here: 2 GB for the container is a safe start.
@@ -249,6 +250,14 @@ Good to know:
   where Shelfmark also looks.
 - Scanned PDFs (pictures of pages) and files with DRM cannot be converted.
   The file is kept and the page gives the reason.
+- The log follows each conversion: a line when calibre moves on to its next
+  step (`Converting "Book.pdf": tidying the text (34%), 95 s in.`), a line
+  when it ends, and, when it fails or runs out of time, the last things
+  calibre itself printed.
+- To see calibre at work on one file without Shelfmark in between, run it by
+  hand: `time ebook-convert /downloads/Book.pdf /tmp/test.epub --enable-heuristics`
+  (that is the command Shelfmark runs for a PDF; other files go without
+  the last word).
 
 Not tested here: all of this was built and tested with a stand-in for
 calibre (`dev/fake-ebook-convert.js`). Calibre itself was not run, neither

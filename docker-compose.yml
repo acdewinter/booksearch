@@ -21,6 +21,7 @@ services:
       APP_URL: ${APP_URL:-}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-512}
       EBOOK_CONVERT: ${EBOOK_CONVERT:-}
+      CONVERT_TIMEOUT_MIN: ${CONVERT_TIMEOUT_MIN:-60}
       # Only for senders behind a firewall; also publish the same ports below.
       DCC_PORTS: ${DCC_PORTS:-}
       DCC_PUBLIC_IP: ${DCC_PUBLIC_IP:-}

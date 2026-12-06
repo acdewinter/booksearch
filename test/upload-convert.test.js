@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { startApp } from '../dev/app-harness.js';
 import { makeEpub } from '../dev/make-epub.js';
 import { Collection, CollectionError } from '../server/collection/store.js';
-import { Converter, explainFailure } from '../server/convert.js';
+import { Converter, explainFailure, readProgress } from '../server/convert.js';
 
 const FAKE = fileURLToPath(new URL('../dev/fake-ebook-convert.js', import.meta.url));
 const PDF = Buffer.from('%PDF-1.7\n% a stand-in: the practice converter does not read it\n');
@@ -164,30 +164,61 @@ test('a conversion that fails says why, and leaves the file alone', async (t) =>
   assert.deepEqual(collection.list('local').conversions.map((c) => c.name), ['Kindle book with DRM.azw3']);
 });
 
-test('conversions run one at a time, and one that takes too long is stopped', async (t) => {
+test('conversions run one at a time, and say how far they are', async (t) => {
   const { collection, converter, put, converted } = setup(t);
   await converter.check();
   put('one.pdf', PDF);
   put('two.pdf', PDF);
+  process.env.FAKE_CONVERT_MS = '600';
   const first = converted();
   collection.convert('one.pdf');
   collection.convert('two.pdf');
   await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(collection.list('local').conversions.map((c) => c.state), ['working', 'waiting']);
-  // The one that waits can be taken back; the one under way cannot.
+  assert.deepEqual(collection.list('local').conversions.map((c) => [c.state, c.stage]), [['working', undefined], ['waiting', undefined]]);
+  // The one that waits can be taken back before its turn comes.
   collection.dismissConversion('two.pdf');
-  collection.dismissConversion('one.pdf');
   assert.deepEqual(collection.list('local').conversions.map((c) => c.path), ['one.pdf']);
+
+  // What calibre says it is doing is passed on as it goes.
+  const seen = [];
+  collection.onChange(() => {
+    const [job] = collection.conversions();
+    if (job?.stage && seen.at(-1) !== `${job.stage} ${job.percent}%`) seen.push(`${job.stage} ${job.percent}%`);
+  });
   assert.equal((await first).epub.name, 'one.epub');
+  assert.deepEqual(seen, ['reading the file 1%', 'tidying the text 34%', 'writing the epub 67%']);
   await collection.convertQueue;
   assert.equal(fs.existsSync(path.join(collection.downloadDir, 'two.epub')), false);
+});
 
-  converter.timeoutMs = 300;
-  process.env.FAKE_CONVERT_MS = '5000';
+test('a conversion that takes too long is stopped, and one under way can be stopped by hand', async (t) => {
+  const { collection, converter, put, converted, names } = setup(t);
+  await converter.check();
+  put('one.pdf', PDF);
+  put('two.pdf', PDF);
+
+  converter.timeoutMs = 1700;
+  process.env.FAKE_CONVERT_MS = '3000';
   const slow = converted();
-  collection.convert('two.pdf');
-  assert.match((await slow).error, /took longer than/);
+  collection.convert('one.pdf', { removeSource: true });
+  assert.equal((await slow).error, 'Converting took longer than 0 minutes and was stopped while calibre was tidying the text (34%).');
   assert.equal(converter.running.size, 0);
+
+  // Stopped by hand: nothing is reported as failed, and the file is as it was.
+  converter.timeoutMs = 60_000;
+  let reported = 0;
+  collection.onConverted(() => {
+    reported += 1;
+  });
+  collection.convert('two.pdf', { removeSource: true });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(collection.list('local').conversions.find((c) => c.path === 'two.pdf').state, 'working');
+  collection.dismissConversion('two.pdf');
+  await collection.convertQueue;
+  assert.equal(converter.running.size, 0);
+  assert.deepEqual(collection.list('local').conversions.map((c) => [c.path, c.state]), [['one.pdf', 'failed']]);
+  assert.equal(reported, 0);
+  assert.deepEqual(names(), ['one.pdf', 'two.pdf']);
 });
 
 test('without calibre the app says so and stays as it was', async (t) => {
@@ -204,6 +235,12 @@ test('what calibre prints becomes a reason a person can read', () => {
   assert.equal(explainFailure('Error: Incorrect password', 'pdf'), 'This PDF is protected with a password, so it cannot be converted.');
   assert.equal(explainFailure('Traceback (most recent call last):\n  File "a.py", line 3, in main\n    run()\nValueError: bad thing\n', 'docx'), 'Calibre could not convert this file: bad thing');
   assert.equal(explainFailure('', 'txt'), 'Calibre could not convert this file.');
+  assert.deepEqual(readProgress('1% Converting input to HTML...'), { percent: 1, stage: 'reading the file' });
+  assert.deepEqual(readProgress('  34% Running transforms on e-book...'), { percent: 34, stage: 'tidying the text' });
+  assert.deepEqual(readProgress('67% Running EPUB Output plugin'), { percent: 67, stage: 'writing the epub' });
+  assert.deepEqual(readProgress('50% Something new'), { percent: 50, stage: 'Something new' });
+  assert.equal(readProgress('InputFormatPlugin: PDF Input running'), null);
+  assert.equal(readProgress('Parsed 100% of nothing'), null);
 });
 
 test('leftovers of an upload or conversion that was cut off are cleared at the start', (t) => {

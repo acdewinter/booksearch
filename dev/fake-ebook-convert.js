@@ -32,7 +32,10 @@ if (!input || !output || !fs.existsSync(input)) {
 
 const name = path.basename(input, path.extname(input));
 const wait = process.env.FAKE_CONVERT_MS ? Number(process.env.FAKE_CONVERT_MS) : /slow/i.test(name) ? 10_000 : 1000;
+// Calibre says how far it is in lines like these.
 console.log(`1% Converting input to HTML...\nInputFormatPlugin: ${path.extname(input).slice(1).toUpperCase()} Input running`);
+setTimeout(() => console.log('34% Running transforms on e-book...'), wait / 3);
+setTimeout(() => console.log('67% Running EPUB Output plugin'), (wait * 2) / 3);
 
 setTimeout(() => {
   if (/drm/i.test(name)) {

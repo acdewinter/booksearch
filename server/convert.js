@@ -5,7 +5,10 @@
 //
 // A conversion can take minutes and a good deal of memory, so it runs as a
 // process of its own, at low priority, one at a time (the collection sees to
-// that), and is stopped when it takes too long.
+// that), and is stopped when it takes too long or when someone says so.
+// Calibre says how far it is as it goes ("34% Running transforms on
+// e-book..."), which is passed on, so a slow conversion can be told from a
+// stuck one.
 
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -28,8 +31,20 @@ const RECHECK_MS = 60 * 1000;
 const VERSION_TIMEOUT_MS = 30 * 1000;
 const KEPT_OUTPUT = 16 * 1024;
 
-/** An error whose message is meant for the person using the app. */
+/** An error whose message is meant for the person using the app. `output` is the last of what calibre printed. */
 export class ConvertError extends Error {}
+
+/** One of calibre's progress lines in plain words: "34% Running transforms on e-book..." -> { percent: 34, stage: 'tidying the text' }. */
+export function readProgress(line) {
+  const m = /^\s*(\d{1,3})%\s+(.*\S)/.exec(line);
+  if (!m || Number(m[1]) > 100) return null;
+  const said = m[2].replace(/\.+$/, '');
+  const stage = /converting input/i.test(said) ? 'reading the file'
+    : /transforms/i.test(said) ? 'tidying the text'
+      : /output/i.test(said) ? 'writing the epub'
+        : said.slice(0, 80);
+  return { percent: Number(m[1]), stage };
+}
 
 /** Why calibre gave up, from what it printed, in words for the person waiting. */
 export function explainFailure(output, format) {
@@ -51,7 +66,7 @@ export class Converter {
   constructor(o) {
     this.homeDir = path.join(o.dataDir, 'calibre');
     this.command = (o.command || '').trim();
-    this.timeoutMs = o.timeoutMs || 20 * 60 * 1000;
+    this.timeoutMs = o.timeoutMs || 60 * 60 * 1000;
     this.found = null;     // { command, version } once the program was seen to run
     this.checkedAt = 0;
     this.checking = null;
@@ -116,9 +131,11 @@ export class Converter {
    * @param {string} output  the .epub to write
    * @param {object} [o]
    * @param {string} [o.workDir] a folder for calibre's temporary files, emptied by the caller afterwards
+   * @param {AbortSignal} [o.signal] stops the conversion; the error then has `stopped: true`
+   * @param {(progress: {percent: number, stage: string}) => void} [o.onProgress] how far calibre says it is
    * Throws ConvertError with a message for the person waiting.
    */
-  async convert(input, output, { workDir } = {}) {
+  async convert(input, output, { workDir, signal, onProgress } = {}) {
     const found = this.found || await this.check();
     if (!found) throw new ConvertError('Calibre is not installed on the server, so files cannot be converted.');
     const format = path.extname(input).slice(1).toLowerCase();
@@ -143,17 +160,35 @@ export class Converter {
       }
       this.running.add(child);
       let said = '';
+      let line = '';
+      let at = null; // the last progress calibre reported
       const hear = (chunk) => {
         said = (said + chunk).slice(-KEPT_OUTPUT);
+        const lines = (line + chunk).split(/\r?\n/);
+        line = lines.pop().slice(-2000);
+        for (const one of lines) {
+          const progress = readProgress(one);
+          if (!progress) continue;
+          at = progress;
+          onProgress?.(progress);
+        }
       };
       child.stdout.on('data', hear);
       child.stderr.on('data', hear);
+      const fail = (message, extra = {}) => reject(Object.assign(new ConvertError(message), { output: said }, extra));
 
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
         this.#kill(child);
       }, this.timeoutMs);
+      let stopped = false;
+      const stop = () => {
+        stopped = true;
+        this.#kill(child);
+      };
+      if (signal?.aborted) stop();
+      else signal?.addEventListener('abort', stop, { once: true });
 
       child.once('spawn', () => {
         // Converting is the patient job here: downloads and the pages people have open come first,
@@ -179,17 +214,21 @@ export class Converter {
           reject(new ConvertError(`Calibre could not be started: ${err.message}`));
         }
       });
-      child.once('close', (code, signal) => {
+      child.once('close', (code, killedBy) => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', stop);
         this.running.delete(child);
-        if (timedOut) {
-          reject(new ConvertError(`Converting took longer than ${Math.round(this.timeoutMs / 60000)} minutes and was stopped.`));
-        } else if (signal) {
-          reject(new ConvertError(signal === 'SIGKILL'
+        if (stopped) {
+          fail('Converting was stopped.', { stopped: true });
+        } else if (timedOut) {
+          const where = at ? `while calibre was ${at.stage} (${at.percent}%)` : 'before calibre said how far it was';
+          fail(`Converting took longer than ${Math.round(this.timeoutMs / 60000)} minutes and was stopped ${where}.`);
+        } else if (killedBy) {
+          fail(killedBy === 'SIGKILL'
             ? 'Converting was stopped part way. The server may have run out of memory.'
-            : 'Converting was stopped part way.'));
+            : 'Converting was stopped part way.');
         } else if (code !== 0) {
-          reject(new ConvertError(explainFailure(said, format)));
+          fail(explainFailure(said, format));
         } else {
           resolve();
         }

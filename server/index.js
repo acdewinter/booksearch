@@ -33,7 +33,7 @@ const hardcover = new Hardcover({
   dataDir: config.dataDir,
 });
 // Makes epubs out of PDFs and other ebooks, with calibre when that is installed.
-const converter = new Converter({ dataDir: config.dataDir, command: config.ebookConvert });
+const converter = new Converter({ dataDir: config.dataDir, command: config.ebookConvert, timeoutMs: config.convertTimeoutMs });
 // The books you have: files in the download folder, each tied to a title.
 const collection = new Collection({
   dataDir: config.dataDir,

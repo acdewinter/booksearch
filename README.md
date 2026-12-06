@@ -146,7 +146,9 @@ IRC. Choose them, or drop them anywhere on the page; several at once is fine.
   better on a phone than a PDF and is what the reader app opens. The epub
   shows up under **Not sorted yet** when it is ready, which takes from under
   a minute to several for a long book with pictures. Files are converted one
-  at a time, and the page says when each is done.
+  at a time. While one is being made, its row says what calibre is doing
+  (reading the file, tidying the text, writing the epub) and since when,
+  with **Stop** beside it, and the page says when each is done.
 - Once its epub is made, the file you uploaded is deleted from the server,
   unless you tick **Keep the original files on the server too**. Your own
   copy is never touched. If no epub could be made, the file stays and the
@@ -418,6 +420,7 @@ All optional, set as environment variables (or in a `.env` file locally, see
 | `HARDCOVER_ALLOWED_USERS` | empty | Hardcover usernames that may sign in, comma separated. Empty: only the first account that signs in. |
 | `APP_URL`       | empty    | The address people open the app at, such as `https://books.example.com`. Only needed if the redirect to Hardcover comes out with the wrong address behind your proxy. |
 | `MAX_UPLOAD_MB` | `512`    | Largest single file that can be uploaded: a list, or a book for the collection. |
+| `CONVERT_TIMEOUT_MIN` | `60` | How many minutes one conversion to epub may take before it is stopped. |
 | `EBOOK_CONVERT` | empty    | Where calibre's `ebook-convert` program is, for making epubs out of other ebooks. Empty: it is looked for on the `PATH`, in `/opt/calibre` and in `/Applications/calibre.app`. |
 | `DOWNLOAD_DIR`  | `downloads` inside `DATA_DIR` (`/downloads` in Docker) | Where files received over IRC are saved. |
 | `DCC_PORTS`     | empty    | Ports the app may accept connections on, such as `50000-50010`. Only needed for senders behind a firewall; see DEPLOYMENT.md. |

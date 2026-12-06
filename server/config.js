@@ -70,6 +70,8 @@ export const config = {
   // Calibre's `ebook-convert`, for making epubs out of other ebooks. Empty =
   // looked for on the PATH and where calibre usually installs it.
   ebookConvert: (process.env.EBOOK_CONVERT || '').trim(),
+  // How long one conversion may take before it is stopped.
+  convertTimeoutMs: number(process.env.CONVERT_TIMEOUT_MIN, 60) * 60 * 1000,
   // Only needed for senders behind a firewall: ports this app may accept
   // connections on, and this machine's public address.
   dccPorts: portRange(process.env.DCC_PORTS),

@@ -97,7 +97,15 @@ function conversionParts(file, { started, onChange }) {
     }
   };
   if (job?.state === 'working') {
-    lines.push(h('p', { class: 'dl-text' }, 'Being made into an epub. A long book can take a few minutes.'), busyBar(`Converting ${file.name}`));
+    // What calibre says it is doing, so a slow conversion can be told from a stuck one.
+    const since = job.startedAt ? ` Started ${ago(new Date(job.startedAt).toISOString())}.` : '';
+    lines.push(
+      h('p', { class: 'dl-text' },
+        job.stage ? `Being made into an epub: ${job.stage} (${job.percent}%).` : 'Being made into an epub. A long book can take a few minutes.',
+        since, ' ',
+        h('button', { type: 'button', class: 'text-button', onclick: act('convert-dismiss', { path: file.path }) }, 'Stop')),
+      busyBar(`Converting ${file.name}`),
+    );
   } else if (job?.state === 'waiting') {
     lines.push(h('p', { class: 'dl-text' }, 'Waiting its turn to be made into an epub. ',
       h('button', { type: 'button', class: 'text-button', onclick: act('convert-dismiss', { path: file.path }) }, 'Don’t convert')));
